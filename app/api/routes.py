@@ -189,35 +189,31 @@ async def scan_product(
                 _apply_off_data(product, raw_data)
         session.add(product)
 
-    # 3. ANALYSIS: generic results are cached on the product and shared; personalized results are
-    #    cached per user and only reused while that user's profile (and the analysis version) is
-    #    unchanged. Never cache personalized output on Product.
+    # 3. ANALYSIS: /api/scan/{barcode} serves the cached generic (profile-free) analysis so all
+    #    pre-imported products respond immediately with zero LLM wait. Groq only runs here when a
+    #    brand-new product arrives. Personalized LLM insights are generated on-demand via
+    #    POST /api/scan/{barcode}/personal when the user taps "Is this good for me?".
     profile_ctx = _profile_context(profile)
-    personalized = any(v for v in profile_ctx.values())
 
     agent_output = None
-    cached_personal = None
-    profile_hash = None
-    if personalized:
-        profile_hash = hashlib.sha256(json.dumps(
-            {"analysis_version": GENERIC_ANALYSIS_VERSION, **profile_ctx}, sort_keys=True, default=str
-        ).encode()).hexdigest()
-        cached_stmt = select(PersonalizedAnalysis).where(
-            PersonalizedAnalysis.user_id == current_user.id,
-            PersonalizedAnalysis.barcode == barcode,
-        )
-        cached_personal = (await session.execute(cached_stmt)).scalars().first()
-        if cached_personal and cached_personal.profile_hash == profile_hash:
-            logger.info(f"Serving cached personalized analysis for user {current_user.id}, barcode {barcode}")
-            agent_output = cached_personal.payload
-    elif product.health_score is not None and (product.analysis_version or 0) >= GENERIC_ANALYSIS_VERSION:
+    if product.health_score is not None and (product.analysis_version or 0) >= GENERIC_ANALYSIS_VERSION:
         logger.info(f"Serving cached generic analysis for barcode {barcode}")
         agent_output = {k: getattr(product, k) for k in ANALYSIS_FIELDS}
 
-    # Run the LLM analysis and the alternatives search concurrently; both are network-bound.
-    analysis_coro = _run_analysis(product, profile_ctx if personalized else {}) if agent_output is None else None
-    alternatives_coro = _refresh_alternatives(product) if _alternatives_stale(product) else None
-    results = await asyncio.gather(*(c for c in (analysis_coro, alternatives_coro) if c is not None))
+    # Run the LLM analysis (only for new/uncached products) and alternatives concurrently.
+    analysis_coro = _run_analysis(product, {}) if agent_output is None else None
+    alternatives_coro = _refresh_alternatives(product, session) if _alternatives_stale(product) else None
+
+    async def _safe_alternatives():
+        if alternatives_coro is None:
+            return None
+        try:
+            return await asyncio.wait_for(alternatives_coro, timeout=3.5)
+        except (asyncio.TimeoutError, Exception) as e:
+            logger.warning(f"Alternatives lookup timed out or failed for {product.barcode}: {e}")
+            return None
+
+    results = await asyncio.gather(*(c for c in (analysis_coro, _safe_alternatives()) if c is not None))
     if analysis_coro is not None:
         agent_output = results[0]
     if alternatives_coro is not None:
@@ -229,21 +225,9 @@ async def scan_product(
 
     if analysis_coro is not None:
         if agent_output is not None:
-            if personalized:
-                if cached_personal:
-                    cached_personal.profile_hash = profile_hash
-                    cached_personal.payload = agent_output
-                    cached_personal.created_at = datetime.utcnow()
-                    session.add(cached_personal)
-                else:
-                    session.add(PersonalizedAnalysis(
-                        user_id=current_user.id, barcode=barcode,
-                        profile_hash=profile_hash, payload=agent_output,
-                    ))
-            else:
-                for k in ANALYSIS_FIELDS:
-                    setattr(product, k, agent_output.get(k))
-                product.analysis_version = GENERIC_ANALYSIS_VERSION
+            for k in ANALYSIS_FIELDS:
+                setattr(product, k, agent_output.get(k))
+            product.analysis_version = GENERIC_ANALYSIS_VERSION
         else:
             agent_output = {
                 "verdict": None,
@@ -260,7 +244,74 @@ async def scan_product(
         session.add(UserScan(user_id=current_user.id, barcode=barcode))
         await session.commit()
 
-    # Build response: Product Data + (possibly personalized) Analysis + per-user safety checks
+    # Build response: Product Data + Generic Analysis + instant deterministic per-user safety checks
+    response_data = product.model_dump()
+    response_data.update(agent_output)
+    response_data["alternatives"] = filter_for_user(product.alternatives, profile_ctx)
+    if agent_output.get("health_score") is not None:
+        allergens = extract_allergens(product.ingredients_text or "", product.allergens)
+        alerts = personal_alerts(allergens, product.diet_tags, product.ingredients_text, profile_ctx)
+        response_data = apply_personal_alerts(response_data, alerts)
+    return response_data
+
+
+@router.post("/scan/{barcode}/personal", response_model=ProductResponse)
+@limiter.limit("20/minute")
+async def scan_product_personal(
+    barcode: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """On-demand personalized LLM insight ("Ask AI — Is This Good For Me?")."""
+    product = (await session.execute(select(Product).where(Product.barcode == barcode))).scalars().first()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found. Please scan the barcode first.")
+
+    profile = (
+        await session.execute(select(UserProfile).where(UserProfile.user_id == current_user.id))
+    ).scalars().first()
+    profile_ctx = _profile_context(profile)
+
+    if not any(v for v in profile_ctx.values()):
+        # No profile set: return generic analysis + alerts without an extra LLM call.
+        agent_output = {k: getattr(product, k) for k in ANALYSIS_FIELDS}
+    else:
+        profile_hash = hashlib.sha256(
+            json.dumps({"analysis_version": GENERIC_ANALYSIS_VERSION, **profile_ctx}, sort_keys=True, default=str).encode()
+        ).hexdigest()
+        cached_personal = (
+            await session.execute(
+                select(PersonalizedAnalysis).where(
+                    PersonalizedAnalysis.user_id == current_user.id,
+                    PersonalizedAnalysis.barcode == barcode,
+                )
+            )
+        ).scalars().first()
+
+        if cached_personal and cached_personal.profile_hash == profile_hash:
+            logger.info(f"Serving cached personalized analysis for user {current_user.id}, barcode {barcode}")
+            agent_output = cached_personal.payload
+        else:
+            agent_output = await _run_analysis(product, profile_ctx)
+            if agent_output is None:
+                raise HTTPException(status_code=503, detail="Could not generate personalized insight right now.")
+            if cached_personal:
+                cached_personal.profile_hash = profile_hash
+                cached_personal.payload = agent_output
+                cached_personal.created_at = datetime.utcnow()
+                session.add(cached_personal)
+            else:
+                session.add(
+                    PersonalizedAnalysis(
+                        user_id=current_user.id,
+                        barcode=barcode,
+                        profile_hash=profile_hash,
+                        payload=agent_output,
+                    )
+                )
+            await session.commit()
+
     response_data = product.model_dump()
     response_data.update(agent_output)
     response_data["alternatives"] = filter_for_user(product.alternatives, profile_ctx)
@@ -304,7 +355,7 @@ def _alternatives_stale(product: Product) -> bool:
     return updated is None or datetime.utcnow() - updated > timedelta(days=30)
 
 
-async def _refresh_alternatives(product: Product) -> Optional[list]:
+async def _refresh_alternatives(product: Product, session: Optional[AsyncSession] = None) -> Optional[list]:
     """None means the search failed (keep what we had); [] means nothing better exists."""
     try:
         current = compute_health_score(
@@ -315,7 +366,7 @@ async def _refresh_alternatives(product: Product) -> Optional[list]:
             serving_size=product.serving_size, product_name=product.name,
             food_groups=product.food_groups or [], off_allergens=product.allergens,
         )
-        return await find_alternatives(product, current.health_score)
+        return await find_alternatives(product, current.health_score, session=session)
     except Exception as e:
         logger.warning(f"Alternatives lookup failed for {product.barcode}: {e}")
         return None
@@ -402,7 +453,7 @@ async def get_scan_history(
     result = await session.execute(statement)
     products = result.all()
     
-    return _history_rows(products, limit=50)
+    return await _history_rows(session, current_user.id, products, limit=50)
 
 @router.post("/report-missing")
 async def report_missing_product(
@@ -512,24 +563,77 @@ async def get_user_history(
     result = await session.execute(statement)
     products = result.all()
     
-    return _history_rows(products)
+    return await _history_rows(session, current_user.id, products)
 
 
-def _history_rows(product_scans, limit: Optional[int] = None) -> list:
-    """Unique products, newest scan first, from (Product, scanned_at) rows. Alternatives are left
-    out: they are only safe to show after per-user allergy filtering, which happens on scan."""
-    seen, rows = set(), []
+async def _history_rows(session: AsyncSession, user_id: int, product_scans, limit: Optional[int] = None) -> list:
+    """Unique products, newest scan first, from (Product, scanned_at) rows.
+    Populates with the user's personalized analysis or fallback computed score."""
+    seen, unique_products = set(), []
     for p, scanned_at in product_scans:
         if p.barcode in seen:
             continue
         seen.add(p.barcode)
+        unique_products.append((p, scanned_at))
+        if limit and len(unique_products) >= limit:
+            break
+
+    if not unique_products:
+        return []
+
+    # Batch query personalized analysis for this user
+    barcodes = [p.barcode for p, _ in unique_products]
+    personal_stmt = select(PersonalizedAnalysis).where(
+        PersonalizedAnalysis.user_id == user_id,
+        PersonalizedAnalysis.barcode.in_(barcodes)
+    )
+    personal_res = await session.execute(personal_stmt)
+    personal_by_barcode = {pa.barcode: pa.payload for pa in personal_res.scalars().all()}
+
+    rows = []
+    for p, scanned_at in unique_products:
         row = p.model_dump()
         row["alternatives"] = []
         row["scanned_at"] = scanned_at
+
+        # 1. Overlay personalized analysis if it exists for this user
+        if p.barcode in personal_by_barcode:
+            payload = personal_by_barcode[p.barcode]
+            for field in ANALYSIS_FIELDS:
+                if field in payload and payload[field] is not None:
+                    row[field] = payload[field]
+
+        # 2. If health_score is still missing or 0, compute score deterministically
+        if row.get("health_score") is None:
+            try:
+                computed = compute_health_score(
+                    nutrients=p.nutrients or {}, nova_group=p.nova_group,
+                    nutri_score=p.nutri_score, additives_tags=p.additives_tags or [],
+                    nutrient_levels=p.nutrient_levels or {}, ingredients=p.ingredients or [],
+                    ingredients_text=p.ingredients_text or "", categories=p.categories,
+                    serving_size=p.serving_size, product_name=p.name,
+                    food_groups=p.food_groups or [], off_allergens=p.allergens,
+                )
+                row["health_score"] = computed.health_score
+                row["verdict"] = computed.verdict
+                row["health_scale"] = computed.health_scale
+                row["is_good_for_health"] = computed.is_good_for_health
+                row["safe_consumption_frequency"] = computed.safe_consumption_frequency
+                if not row.get("score_breakdown"):
+                    row["score_breakdown"] = {
+                        "concerns": computed.concerns,
+                        "positives": computed.positives,
+                        "category": computed.category_group,
+                        "allergens": computed.allergens,
+                        "data_confidence": computed.data_confidence,
+                    }
+            except Exception as e:
+                logger.warning(f"Error computing fallback score for {p.barcode}: {e}")
+
         rows.append(row)
-        if limit and len(rows) >= limit:
-            break
+
     return rows
+
 
 @router.get("/profile")
 async def get_profile(

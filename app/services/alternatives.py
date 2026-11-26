@@ -9,6 +9,10 @@ import asyncio
 import logging
 from typing import Optional
 
+from sqlmodel import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.products import Product
 from app.services.openfoodfacts import OFFUnavailable, get_product_from_api, search_category_candidates
 from app.services.personal import personal_alerts
 from app.services.scoring import compute_health_score, _split_tags, _UNINFORMATIVE_TAGS
@@ -18,8 +22,9 @@ logger = logging.getLogger(__name__)
 ALTERNATIVES_VERSION = 2
 MIN_IMPROVEMENT = 10   # points better than the scanned product
 MIN_SCORE = 50         # never suggest something we would rate LIMIT or AVOID
-SHORTLIST = 8          # products fetched in full per scan (OFF allows ~100 product reads/min)
+SHORTLIST = 4          # products fetched in full per scan (reduced from 8 for fast scan response)
 MAX_RESULTS = 5
+
 
 
 def _search_tags(categories: Optional[str]) -> list:
@@ -68,8 +73,64 @@ def _why_better(current: dict, alt: dict, current_nova: Optional[int], alt_nova:
     return reasons[:2]
 
 
-async def find_alternatives(product, current_score: int) -> list:
+async def _find_local_alternatives(
+    product: Product, current_score: int, session: AsyncSession
+) -> list:
+    """Fast local PostgreSQL lookup (~5-15 ms) before falling back to external OFF HTTP search."""
+    tags = _search_tags(product.categories)
+    if not tags:
+        return []
+    min_target = max(MIN_SCORE, current_score + MIN_IMPROVEMENT)
+
+    seen = {product.barcode}
+    results = []
+    for tag in tags:
+        stmt = (
+            select(Product)
+            .where(
+                Product.barcode != product.barcode,
+                Product.health_score >= min_target,
+                Product.categories.ilike(f"%{tag}%"),
+            )
+            .order_by(Product.health_score.desc())
+            .limit(10)
+        )
+        candidates = (await session.execute(stmt)).scalars().all()
+        for c in candidates:
+            if c.barcode in seen:
+                continue
+            seen.add(c.barcode)
+            nutrients = c.nutrients or {}
+            if not nutrients.get("energy-kcal_100g") and not nutrients.get("energy_100g"):
+                continue
+            results.append({
+                "code": c.barcode,
+                "name": c.name,
+                "brand": c.brand,
+                "image_url": c.image_url,
+                "nutri_score": c.nutri_score,
+                "health_score": c.health_score,
+                "verdict": c.verdict,
+                "why_better": _why_better(product.nutrients or {}, nutrients, product.nova_group, c.nova_group),
+                "allergens": (c.score_breakdown or {}).get("allergens") or [],
+                "diet_tags": c.diet_tags or [],
+                "ingredients_text": (c.ingredients_text or "")[:1500],
+            })
+        if len(results) >= MAX_RESULTS:
+            break
+    results.sort(key=lambda a: -(a.get("health_score") or 0))
+    return results
+
+
+async def find_alternatives(product, current_score: int, session: Optional[AsyncSession] = None) -> list:
     """Returns cached-shape dicts; per-user filtering happens in filter_for_user()."""
+    if current_score >= 85:
+        return []
+    if session is not None:
+        local = await _find_local_alternatives(product, current_score, session)
+        if len(local) >= 2:
+            return local
+
     codes, seen = [], {product.barcode}
     for tag in _search_tags(product.categories):
         for c in await search_category_candidates(tag, exclude_code=product.barcode):
