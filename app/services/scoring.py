@@ -295,9 +295,10 @@ def user_allergen_categories(user_allergies) -> set:
         a = str(raw).lower().strip()
         if not a or a in {"none", "no", "nil", "na", "n/a"}:
             continue
-        if "peanut" in a or "groundnut" in a:
+        has_nut_word = bool(re.search(r"\bnuts?\b", a)) and not any(x in a for x in ("nutmeg", "coconut"))
+        if "peanut" in a or "groundnut" in a or (has_nut_word and "tree" not in a):
             cats.add("peanuts")
-        elif "nut" in a or any(k in a for k in ("almond", "cashew", "walnut", "pistachio", "hazelnut")):
+        if has_nut_word or any(k in a for k in ("almond", "cashew", "walnut", "pistachio", "hazelnut")):
             cats.add("tree_nuts")
         if any(k in a for k in ("dairy", "milk", "lactose", "casein", "whey")):
             cats.add("milk")
@@ -1198,6 +1199,36 @@ def compute_health_score(
             "reason": "Contains artificial/synthetic sweeteners — score hard-capped at 65 to prevent chemical masquerading",
             "label": "Artificially sweetened",
             "points": "cap"
+        })
+
+    # Single-ingredient / concentrated staples cap (salt, ghee, butter, honey, jaggery)
+    sugars_val = float(nutrients.get("sugars_100g") or 0)
+    salt_val = nutrients.get("salt_100g")
+    if salt_val is None and nutrients.get("sodium_100g") is not None:
+        salt_val = float(nutrients["sodium_100g"]) * 2.5
+    salt_val = float(salt_val or 0)
+    sat_fat_val = float(nutrients.get("saturated-fat_100g") or 0)
+
+    if salt_val >= 5.0:
+        raw = min(raw, 49.0)
+        all_deductions.insert(0, {
+            "reason": f"Very high salt ({salt_val:.1f}g/100g) — cooking ingredient, use sparingly",
+            "label": "Cooking ingredient — use sparingly",
+            "points": "cap",
+        })
+    elif sugars_val >= 40.0:
+        raw = min(raw, 49.0)
+        all_deductions.insert(0, {
+            "reason": f"Very high sugar ({sugars_val:.1f}g/100g) — concentrated sweetener, use sparingly",
+            "label": "Very high sugar — use sparingly",
+            "points": "cap",
+        })
+    elif sat_fat_val >= 30.0:
+        raw = min(raw, 49.0)
+        all_deductions.insert(0, {
+            "reason": f"Very high saturated fat ({sat_fat_val:.1f}g/100g) — cooking fat, use sparingly",
+            "label": "Cooking fat — use sparingly",
+            "points": "cap",
         })
 
     # Missing ingredients penalty

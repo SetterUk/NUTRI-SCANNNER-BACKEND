@@ -91,8 +91,8 @@ dependencies {
     // Fix for Kotlin 2.2+ Kapt metadata error
     kapt("org.jetbrains.kotlin:kotlin-metadata-jvm:2.3.0")
     
-    // On-Device AI — Gemma 4 E2B / MediaPipe LLM Inference
-    implementation("com.google.mediapipe:tasks-genai:0.10.20")
+    // On-Device AI — Gemma 4 E2B / MediaPipe LLM Inference (0.10.27 is 16 KB page-aligned for targetSdk 36)
+    implementation("com.google.mediapipe:tasks-genai:0.10.27")
     implementation("com.google.mlkit:genai-prompt:1.0.0-beta4")
     implementation("com.google.mlkit:genai-common:1.0.0-beta4")
     implementation("com.google.android.gms:play-services-tflite-gpu:16.4.0")

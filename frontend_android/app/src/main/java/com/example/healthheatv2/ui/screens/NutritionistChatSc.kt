@@ -377,6 +377,14 @@ private fun terminateActiveGeneration() {
     }
 }
 
+fun clearSharedNutritionistChat() {
+    activeGenerationJob?.cancel()
+    activeGenerationJob = null
+    isCurrentlyGenerating = false
+    sharedChatMessages.clear()
+    hasInitializedChat = false
+}
+
 @Composable
 private fun ChatContent(
     coach: NanoNutritionistCoach, 

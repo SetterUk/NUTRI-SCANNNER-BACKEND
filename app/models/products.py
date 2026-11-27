@@ -79,3 +79,14 @@ class UserAddedProduct(SQLModel, table=True):
     quantity: Optional[str] = None
     barcode: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ProductContribution(SQLModel, table=True):
+    """Audit & moderation queue for user-submitted edits and OCR extractions."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    barcode: str = Field(index=True)
+    source: str = Field(default="MANUAL")  # "MANUAL" | "OCR"
+    payload: Dict[str, Any] = Field(default={}, sa_type=JSON)
+    status: str = Field(default="pending")  # "pending" | "applied"
+    created_at: datetime = Field(default_factory=datetime.utcnow)

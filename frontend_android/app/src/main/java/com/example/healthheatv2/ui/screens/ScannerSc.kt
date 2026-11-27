@@ -85,7 +85,9 @@ private fun CameraPreviewWithOverlay(
     var lastDetectedBarcode by remember { mutableStateOf("") }
 
     LaunchedEffect(apiState) {
-        if (apiState is ApiState.Success) onScanSuccess()
+        if (apiState is ApiState.Success || (apiState as? ApiState.Error)?.message?.contains("404") == true) {
+            onScanSuccess()
+        }
     }
 
     var isFlashOn by remember { mutableStateOf(false) }
@@ -237,13 +239,15 @@ private fun CameraPreviewWithOverlay(
                     }
                 }
                 is ApiState.Error -> {
-                    ScanErrorCard(
-                        message = state.message,
-                        onDismiss = {
-                            viewModel.resetState()
-                            lastDetectedBarcode = ""
-                        }
-                    )
+                    if (!state.message.contains("404")) {
+                        ScanErrorCard(
+                            message = state.message,
+                            onDismiss = {
+                                viewModel.resetState()
+                                lastDetectedBarcode = ""
+                            }
+                        )
+                    }
                 }
                 else -> {}
             }

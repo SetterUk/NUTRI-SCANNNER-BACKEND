@@ -12,14 +12,15 @@ class GroqKeyManager:
     Manages multiple Groq API keys, implementing load balancing and rate limit avoidance.
     """
     def __init__(self, api_keys: List[str]):
-        if not api_keys:
-            raise ValueError("No Groq API keys provided!")
-        
         self.keys = []
-        for key in api_keys:
+        if not api_keys:
+            logger.warning("[GroqManager] No Groq API keys configured; AI calls will return 503.")
+            return
+
+        for idx, key in enumerate(api_keys):
             self.keys.append({
-                "api_key": key,
-                "client": AsyncGroq(api_key=key),
+                "index": idx,
+                "client": AsyncGroq(api_key=key, max_retries=0, timeout=15.0),
                 "reset_time": 0.0,
                 "is_rate_limited": False
             })
@@ -30,13 +31,15 @@ class GroqKeyManager:
         Returns an AsyncGroq client that is not currently rate-limited.
         If all are rate-limited, it returns the one that will reset soonest.
         """
+        if not self.keys:
+            raise RuntimeError("No Groq API keys configured.")
         now = time.time()
         
         # Check if any rate-limited keys have passed their reset time
         for k in self.keys:
             if k["is_rate_limited"] and now >= k["reset_time"]:
                 k["is_rate_limited"] = False
-                logger.info(f"[GroqManager] Key {k['api_key'][:10]}... cooldown finished. Restored.")
+                logger.info(f"[GroqManager] Key #{k['index']} cooldown finished. Restored.")
 
         # Get available keys
         available_keys = [k for k in self.keys if not k["is_rate_limited"]]
@@ -60,7 +63,7 @@ class GroqKeyManager:
             if k["client"] == client:
                 k["is_rate_limited"] = True
                 k["reset_time"] = time.time() + retry_after_seconds
-                logger.warning(f"[GroqManager] Key {k['api_key'][:10]}... marked as rate limited for {retry_after_seconds}s.")
+                logger.warning(f"[GroqManager] Key #{k['index']} marked as rate limited for {retry_after_seconds}s.")
                 break
 
 # Singleton instance

@@ -218,7 +218,10 @@ fun App(modifier: Modifier = Modifier) {
                 authState is com.example.healthheatv2.ui.viewmodel.AuthState.Success -> scannerViewModel.refreshHistory()
                 authState is com.example.healthheatv2.ui.viewmodel.AuthState.Idle &&
                     RetrofitClient.authToken == null &&
-                    authViewModel.getCurrentUser() == null -> scannerViewModel.clearForSignOut()
+                    authViewModel.getCurrentUser() == null -> {
+                        scannerViewModel.clearForSignOut()
+                        clearSharedNutritionistChat()
+                    }
                 RetrofitClient.authToken != null -> scannerViewModel.refreshHistory()
             }
         }
@@ -278,7 +281,12 @@ fun App(modifier: Modifier = Modifier) {
                         viewModel = authViewModel,
                         themeViewModel = themeViewModel,
                         onAuthSuccess = {
-                            navController.navigate(Screen.Onboarding.route) {
+                            val target = if (authViewModel.hasSeenOnboarding() || authViewModel.userProfile.value != null) {
+                                Screen.SearchHub.route
+                            } else {
+                                Screen.Onboarding.route
+                            }
+                            navController.navigate(target) {
                                 popUpTo(Screen.Auth.route) { inclusive = true }
                             }
                         }

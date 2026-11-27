@@ -64,6 +64,25 @@ fun OnboardingScreen(
 
     var isSaving by remember { mutableStateOf(false) }
     var saveMessage by remember { mutableStateOf<String?>(null) }
+
+    val existingProfile by authViewModel.userProfile.collectAsState()
+    var prefilled by remember { mutableStateOf(false) }
+    LaunchedEffect(existingProfile) {
+        val p = existingProfile ?: return@LaunchedEffect
+        if (prefilled) return@LaunchedEffect
+        prefilled = true
+        if (!p.preferredName.isNullOrBlank()) preferredName = p.preferredName
+        if (p.age != null && p.age > 0) age = p.age.toString()
+        if (p.weightKg != null && p.weightKg > 0) weight = p.weightKg.toString()
+        if (p.height != null && p.height > 0) height = p.height.toString()
+        if (!p.allergies.isNullOrEmpty()) allergies = p.allergies.joinToString(", ")
+        if (!p.healthGoals.isNullOrBlank()) selectedGoal = p.healthGoals
+        if (!p.healthTags.isNullOrEmpty()) selectedConditions = p.healthTags.toSet()
+        if (!p.medicalReports.isNullOrBlank()) medicalReports = p.medicalReports
+        if (!p.gender.isNullOrBlank()) gender = p.gender
+        if (!p.activityLevel.isNullOrBlank()) activityLevel = p.activityLevel
+        if (!p.dietaryPreferences.isNullOrBlank()) selectedDiet = p.dietaryPreferences
+    }
     
     val context = LocalContext.current
     val pdfLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->

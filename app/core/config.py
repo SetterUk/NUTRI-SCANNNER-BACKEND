@@ -10,12 +10,14 @@ class Settings(BaseSettings):
     VERSION: str = "1.0.0"
     DATABASE_URL: str
     GROQ_API_KEYS: str = ""
-    
+    GROQ_API_KEY: str = ""
+
     @property
     def groq_api_keys_list(self) -> list[str]:
-        if not self.GROQ_API_KEYS:
+        raw = self.GROQ_API_KEYS or self.GROQ_API_KEY
+        if not raw:
             return []
-        return [k.strip() for k in self.GROQ_API_KEYS.split(",") if k.strip()]
+        return [k.strip() for k in raw.split(",") if k.strip()]
     # Never a public default: anyone could forge a login token for any user. Set it on the host;
     # generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"
     # When unset, a key is derived from DATABASE_URL (see below).

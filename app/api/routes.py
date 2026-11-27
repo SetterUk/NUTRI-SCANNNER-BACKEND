@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
-from app.models.products import Product, UserAddedProduct, PersonalizedAnalysis
+from app.models.products import Product, UserAddedProduct, PersonalizedAnalysis, ProductContribution
 from app.services.openfoodfacts import (
     MISSING_NUTRITION_MESSAGE, OFFUnavailable, get_product_from_api, has_real_nutrients,
 )
@@ -558,46 +558,70 @@ async def report_missing_product(
     return {"status": "success", "message": "Product reported successfully"}
 
 @router.patch("/scan/{barcode}/contribute")
+@limiter.limit("10/minute")
 async def contribute_to_product(
     barcode: str,
+    request: Request,
     data: ContributeProductRequest,
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Allows a user to contribute missing name and ingredients.
-    This wipes the old AI cache so it can be re-analyzed next time.
+    Logs user-submitted product edits into ProductContribution.
+    Applies directly only to missing/unverified rows or rows with empty ingredients;
+    verified OFF products are queued for moderation instead of being overwritten.
     """
+    import re as _re
+    if not _re.fullmatch(r"\d{8,14}", barcode.strip()):
+        raise HTTPException(status_code=400, detail="Invalid barcode format (must be 8-14 digits).")
+
     statement = select(Product).where(Product.barcode == barcode)
     result = await session.execute(statement)
     product = result.scalars().first()
 
-    ingredients_text = data.ingredients_text or ""
+    ingredients_text = (data.ingredients_text or "").strip()[:4000]
     ingredients_list = [i.strip() for i in ingredients_text.split(",") if i.strip()]
 
+    can_apply_directly = (
+        product is None
+        or product.source in ("MANUAL", "COMMUNITY_UNVERIFIED")
+        or not (product.ingredients_text or "").strip()
+    )
+
+    contribution = ProductContribution(
+        user_id=current_user.id,
+        barcode=barcode,
+        source="MANUAL",
+        payload={"name": data.name, "ingredients_text": ingredients_text},
+        status="applied" if can_apply_directly else "pending",
+    )
+    session.add(contribution)
+
+    if not can_apply_directly:
+        await session.commit()
+        return {"status": "queued", "message": "Thank you! Your edit was queued for review."}
+
     if not product:
-        # If it truly doesn't exist, create a skeleton product
         product = Product(
             barcode=barcode,
             name=data.name,
             ingredients_text=ingredients_text,
             ingredients=ingredients_list,
-            source="MANUAL"
+            source="MANUAL",
         )
         session.add(product)
     else:
-        # Update existing — mark as community-submitted so provenance is clear.
-        product.name = data.name
+        if product.source != "OFF":
+            product.name = data.name
+            product.source = "COMMUNITY_UNVERIFIED"
         product.ingredients_text = ingredients_text
         product.ingredients = ingredients_list
-        product.source = "COMMUNITY_UNVERIFIED"
-        
-        # Invalidate AI Cache!
         product.health_score = None
         product.verdict = None
         product.summary = None
         product.ingredients_analysis = []
         product.nutrition_analysis = {}
+        product.analysis_version = 0
         
     # Handle Image Upload
     if data.image_base64 and len(data.image_base64) > 7_000_000:
@@ -828,23 +852,25 @@ async def chat_with_nutritionist(
     current_user: User = Depends(get_current_user)
 ):
     try:
-        allowed_roles = {"system", "user", "assistant"}
-        raw_messages = [
-            {"role": m.role, "content": m.content[:8000]}
-            for m in data.messages[-24:]
-            if m.role in allowed_roles
-        ]
-        # Reinforce system prompt if present or inject supportive guidance
-        has_system = any(m["role"] == "system" for m in raw_messages)
-        if not has_system:
-            raw_messages.insert(0, {
-                "role": "system",
-                "content": (
-                    "You are NutriBot, an expert culinary nutritionist and meal planning coach. "
-                    "Provide practical Indian meal plans, food swaps, and macro calculations based on ICMR/IFCT dietary guidelines. "
-                    "Always answer nutritional, dietary, and meal planning queries directly."
-                )
-            })
+        # Never allow client-supplied system messages to override NutriBot's server prompt.
+        system_prompt = (
+            "You are NutriBot, an expert culinary nutritionist and meal planning coach. "
+            "Provide practical Indian meal plans, food swaps, and macro calculations based on ICMR/IFCT dietary guidelines. "
+            "Always answer nutritional, dietary, and meal planning queries directly and refuse non-food/unrelated tasks."
+        )
+        raw_messages = [{"role": "system", "content": system_prompt}]
+        total_chars = 0
+        for m in data.messages[-20:]:
+            text = (m.content or "").strip()[:4000]
+            if not text:
+                continue
+            role = "user" if m.role == "system" else (m.role if m.role in {"user", "assistant"} else "user")
+            if m.role == "system":
+                text = f"[Context from app]\n{text}"
+            if total_chars + len(text) > 12000:
+                break
+            total_chars += len(text)
+            raw_messages.append({"role": role, "content": text})
 
         response = await _groq_chat_with_retry(
             messages=raw_messages,
@@ -929,9 +955,11 @@ async def ocr_product_label(
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Extracts nutrition facts & ingredients from a back-label photo via Vision LLM, scores it, and saves to DB."""
-    if not data.image_base64 or len(data.image_base64) > 7_000_000:
-        raise HTTPException(status_code=400, detail="Invalid or too large image (max ~5 MB).")
+    """Extracts nutrition facts & ingredients from a back-label photo via Vision LLM, scores it, and saves safely."""
+    if not data.image_base64:
+        raise HTTPException(status_code=400, detail="Missing image.")
+    if len(data.image_base64) > 3_800_000:
+        raise HTTPException(status_code=413, detail="Image too large for Vision OCR (max ~2.8 MB).")
 
     img_uri = data.image_base64 if data.image_base64.startswith("data:") else f"data:image/jpeg;base64,{data.image_base64}"
     prompt = (
@@ -939,8 +967,8 @@ async def ocr_product_label(
         "Return ONLY valid JSON:\n"
         '{"name": "string or null", "brand": "string or null", "ingredients_text": "string or empty", '
         '"serving_size": "string or null", "energy_kcal_100g": number|null, "sugars_100g": number|null, '
-        '"salt_100g": number|null, "saturated_fat_100g": number|null, "fat_100g": number|null, '
-        '"carbohydrates_100g": number|null, "proteins_100g": number|null, "fiber_100g": number|null}'
+        '"salt_100g": number|null, "sodium_mg_100g": number|null, "saturated_fat_100g": number|null, '
+        '"fat_100g": number|null, "carbohydrates_100g": number|null, "proteins_100g": number|null, "fiber_100g": number|null}'
     )
     try:
         resp = await _groq_chat_with_retry(
@@ -960,71 +988,100 @@ async def ocr_product_label(
         raise HTTPException(status_code=503, detail="Could not read nutrition label from image.")
 
     nutrients = {}
-    for src, dst in (
-        ("energy_kcal_100g", "energy-kcal_100g"),
-        ("sugars_100g", "sugars_100g"),
-        ("salt_100g", "salt_100g"),
-        ("saturated_fat_100g", "saturated-fat_100g"),
-        ("fat_100g", "fat_100g"),
-        ("carbohydrates_100g", "carbohydrates_100g"),
-        ("proteins_100g", "proteins_100g"),
-        ("fiber_100g", "fiber_100g"),
-    ):
+    limits = {
+        "energy_kcal_100g": ("energy-kcal_100g", 950.0),
+        "sugars_100g": ("sugars_100g", 100.0),
+        "salt_100g": ("salt_100g", 100.0),
+        "saturated_fat_100g": ("saturated-fat_100g", 100.0),
+        "fat_100g": ("fat_100g", 100.0),
+        "carbohydrates_100g": ("carbohydrates_100g", 100.0),
+        "proteins_100g": ("proteins_100g", 100.0),
+        "fiber_100g": ("fiber_100g", 100.0),
+    }
+    for src, (dst, cap) in limits.items():
         val = extracted.get(src)
         if val is not None:
             try:
-                nutrients[dst] = float(val)
+                f = float(val)
+                if 0.0 <= f <= cap:
+                    nutrients[dst] = f
             except (TypeError, ValueError):
                 pass
+    if "salt_100g" not in nutrients and extracted.get("sodium_mg_100g") is not None:
+        try:
+            sod_g = float(extracted["sodium_mg_100g"]) / 1000.0
+            if 0.0 <= sod_g <= 40.0:
+                nutrients["sodium_100g"] = sod_g
+                nutrients["salt_100g"] = round(sod_g * 2.5, 3)
+        except (TypeError, ValueError):
+            pass
 
     ing_text = (extracted.get("ingredients_text") or "").strip()
-    ing_list = [i.strip() for i in ing_text.split(",") if i.strip()] or ["Unknown Ingredients"]
+    ing_list = [i.strip() for i in ing_text.split(",") if i.strip()]
 
     product = (await session.execute(select(Product).where(Product.barcode == barcode))).scalars().first()
+    can_update_shared = product is None or not has_real_nutrients(product.nutrients) or product.source in ("OCR", "MANUAL")
+    session.add(ProductContribution(
+        user_id=current_user.id,
+        barcode=barcode,
+        source="OCR",
+        payload={"extracted": extracted, "nutrients": nutrients},
+        status="applied" if can_update_shared else "pending",
+    ))
+
     if not product:
         product = Product(barcode=barcode, name=data.name or extracted.get("name") or "Scanned Product", source="OCR", ingredients=ing_list)
-    else:
-        if data.name or extracted.get("name"):
+    elif can_update_shared:
+        if data.name or (extracted.get("name") and not product.name):
             product.name = data.name or extracted.get("name")
-        product.source = "OCR"
-        product.ingredients = ing_list
-    if extracted.get("brand"):
-        product.brand = str(extracted["brand"])[:255]
-    if ing_text:
-        product.ingredients_text = ing_text[:4000]
-    if nutrients:
-        product.nutrients = nutrients
-    if extracted.get("serving_size"):
-        product.serving_size = str(extracted["serving_size"])[:100]
+        if ing_list:
+            product.ingredients = ing_list
+        if product.source != "OFF":
+            product.source = "OCR"
 
-    from app.agents.nutritionist import explain, breakdown
-    scoring = compute_health_score(
-        nutrients=product.nutrients or {},
-        nova_group=product.nova_group,
-        nutri_score=product.nutri_score,
-        additives_tags=product.additives_tags or [],
-        nutrient_levels=product.nutrient_levels or {},
-        ingredients=product.ingredients or [],
-        ingredients_text=product.ingredients_text or "",
-        categories=product.categories,
-        serving_size=product.serving_size,
-        product_name=product.name,
-        food_groups=product.food_groups or [],
-        off_allergens=product.allergens,
-    )
-    exp = explain(scoring, product.name, product.nutrients or {})
-    product.verdict = scoring.verdict
-    product.is_good_for_health = scoring.is_good_for_health
-    product.health_scale = scoring.health_scale
-    product.safe_consumption_frequency = scoring.safe_consumption_frequency
-    product.health_score = scoring.health_score
-    product.score_breakdown = breakdown(scoring)
-    product.health_reason = exp["health_reason"]
-    product.summary = exp["summary"]
-    product.nutrition_analysis = exp["nutrition_analysis"]
-    product.analysis_version = GENERIC_ANALYSIS_VERSION
-    product.updated_at = datetime.utcnow()
-    session.add(product)
+    if can_update_shared:
+        if extracted.get("brand") and not product.brand:
+            product.brand = str(extracted["brand"])[:255]
+        if ing_text and not (product.ingredients_text or "").strip():
+            product.ingredients_text = ing_text[:4000]
+        if nutrients:
+            merged = dict(product.nutrients or {})
+            merged.update(nutrients)
+            product.nutrients = merged
+        if extracted.get("serving_size") and not product.serving_size:
+            product.serving_size = str(extracted["serving_size"])[:100]
+
+        from app.agents.nutritionist import explain, breakdown
+        scoring = compute_health_score(
+            nutrients=product.nutrients or {},
+            nova_group=product.nova_group,
+            nutri_score=product.nutri_score,
+            additives_tags=product.additives_tags or [],
+            nutrient_levels=product.nutrient_levels or {},
+            ingredients=product.ingredients or [],
+            ingredients_text=product.ingredients_text or "",
+            categories=product.categories,
+            serving_size=product.serving_size,
+            product_name=product.name,
+            food_groups=product.food_groups or [],
+            off_allergens=product.allergens,
+        )
+        exp = explain(scoring, product.name, product.nutrients or {})
+        product.verdict = scoring.verdict
+        product.is_good_for_health = scoring.is_good_for_health
+        product.health_scale = scoring.health_scale
+        product.safe_consumption_frequency = scoring.safe_consumption_frequency
+        product.health_score = scoring.health_score
+        product.score_breakdown = breakdown(scoring)
+        product.health_reason = exp["health_reason"]
+        product.summary = exp["summary"]
+        product.nutrition_analysis = exp["nutrition_analysis"]
+        product.ingredients_analysis = []
+        product.analysis_version = GENERIC_ANALYSIS_VERSION
+        product.updated_at = datetime.utcnow()
+        session.add(product)
+
+    session.add(UserScan(user_id=current_user.id, barcode=barcode))
     await session.commit()
     await session.refresh(product)
 
