@@ -14,6 +14,14 @@ class IngredientAnalysis(BaseModel):
     status: IngredientStatus
     reason: str
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, v):
+        s = str(v or "").strip().capitalize()
+        if s in ("Good", "Bad", "Neutral"):
+            return s
+        return "Neutral"
+
 class NutritionAnalysis(BaseModel):
     energy_estimation: str = Field(default="", description="Explanation of how much energy the user will get after eating this, based on kcal and macros.")
     macronutrient_balance: str = Field(default="", description="Summary of the carbs, proteins, and fats balance.")
