@@ -889,6 +889,86 @@ class MealParseRequest(BaseModel):
     text: str
 
 
+@router.get("/meals/search")
+async def search_meal_foods(q: str = "", limit: int = 12):
+    """Instant verified Indian & fitness food search for meal logging autocomplete."""
+    from app.services.meal_catalog import search_foods
+    safe_limit = max(1, min(limit, 30))
+    results = []
+    for f in search_foods(q, limit=safe_limit):
+        macros = f.get("macros") or {}
+        results.append({
+            "food_id": f.get("id"),
+            "name": f.get("name"),
+            "category": f.get("category"),
+            "veg": f.get("veg", True),
+            "serving_size_g": float(f.get("serving_size_g") or 100.0),
+            "calories": float(macros.get("calories") or 0),
+            "protein": float(macros.get("protein") or 0),
+            "carbs": float(macros.get("carbs") or 0),
+            "fat": float(macros.get("fat") or 0),
+            "fiber": float(macros.get("fiber") or 0),
+        })
+    return {"items": results}
+
+
+def _resolve_parsed_meal_items(raw_items: list) -> list:
+    """Matches AI-extracted food items against the verified Indian food catalog for accurate macros & micros."""
+    from app.services.meal_catalog import match_food
+    resolved = []
+    for it in (raw_items or []):
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        name = str(it["name"]).strip()[:80]
+        try:
+            grams = max(1.0, min(float(it.get("grams") or 100.0), 3000.0))
+        except (TypeError, ValueError):
+            grams = 100.0
+
+        matched = match_food(name)
+        if matched:
+            srv_g = max(1.0, float(matched.get("serving_size_g") or 100.0))
+            k = grams / srv_g
+            macros = matched.get("macros") or {}
+            micros = matched.get("micros") or {}
+            resolved.append({
+                "food_id": matched["id"],
+                "name": matched["name"],
+                "grams": round(grams, 1),
+                "calories": round(float(macros.get("calories") or 0) * k, 1),
+                "protein": round(float(macros.get("protein") or 0) * k, 1),
+                "carbs": round(float(macros.get("carbs") or 0) * k, 1),
+                "fat": round(float(macros.get("fat") or 0) * k, 1),
+                "fiber": round(float(macros.get("fiber") or 0) * k, 1),
+                "iron": round(float(micros.get("iron_mg") or 0) * k, 2),
+                "calcium": round(float(micros.get("calcium_mg") or 0) * k, 1),
+                "zinc": round(float(micros.get("zinc_mg") or 0) * k, 2),
+                "b12": round(float(micros.get("b12_mcg") or 0) * k, 2),
+                "vitamin_d": round(float(micros.get("vitamin_d_iu") or 0) * k, 1),
+                "folate": round(float(micros.get("folate_mcg") or 0) * k, 1),
+                "is_estimated": False,
+            })
+        else:
+            def _num(key):
+                try:
+                    return max(0.0, float(it.get(key) or 0.0))
+                except (TypeError, ValueError):
+                    return 0.0
+            resolved.append({
+                "food_id": None,
+                "name": name,
+                "grams": round(grams, 1),
+                "calories": round(_num("calories"), 1),
+                "protein": round(_num("protein"), 1),
+                "carbs": round(_num("carbs"), 1),
+                "fat": round(_num("fat"), 1),
+                "fiber": round(_num("fiber"), 1),
+                "iron": 0.0, "calcium": 0.0, "zinc": 0.0, "b12": 0.0, "vitamin_d": 0.0, "folate": 0.0,
+                "is_estimated": True,
+            })
+    return resolved
+
+
 @router.post("/meals/parse")
 @limiter.limit("30/minute")
 async def parse_meal_text(
@@ -896,15 +976,15 @@ async def parse_meal_text(
     data: MealParseRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """AI-powered Indian & global multi-item meal parser with realistic portion weights (IFCT/INDB calibrated)."""
+    """AI-powered Indian & global multi-item meal parser backed by verified IFCT/INDB food catalog."""
     text = (data.text or "").strip()[:500]
     if not text:
         raise HTTPException(status_code=400, detail="Meal text cannot be empty")
 
     prompt = (
         f"Parse this meal log into individual food items using realistic Indian/global household portion weights "
-        f"(IFCT 2017 / INDB standards: e.g. 1 roti=35g, 1 aloo paratha=110g, 1 katori dal=180g, 1 bowl poha=150g, "
-        f"1 plate biryani=320g, 1 dosa=100g, 1 idli=50g, 1 cup chai=150g, 1 scoop whey=30g).\n"
+        f"(e.g. 1 roti=35g, 1 aloo paratha=110g, 1 katori dal=180g, 1 bowl poha=150g, "
+        f"1 plate biryani=320g, 1 dosa=180g, 1 idli=50g, 1 cup chai=150g, 1 scoop whey=30g).\n"
         f"Meal text: \"{text}\"\n"
         "Return ONLY valid JSON:\n"
         '{"meal_slot": "breakfast"|"lunch"|"dinner"|"snack"|null, '
@@ -922,23 +1002,58 @@ async def parse_meal_text(
             reasoning_effort="low",
         )
         parsed = json.loads(resp.choices[0].message.content or "{}")
-        items = []
-        for it in (parsed.get("items") or []):
-            if not isinstance(it, dict) or not it.get("name"):
-                continue
-            items.append({
-                "name": str(it["name"]).strip()[:80],
-                "grams": max(1.0, float(it.get("grams") or 100.0)),
-                "calories": max(0.0, float(it.get("calories") or 0.0)),
-                "protein": max(0.0, float(it.get("protein") or 0.0)),
-                "carbs": max(0.0, float(it.get("carbs") or 0.0)),
-                "fat": max(0.0, float(it.get("fat") or 0.0)),
-                "fiber": max(0.0, float(it.get("fiber") or 0.0)),
-            })
-        return {"meal_slot": parsed.get("meal_slot"), "items": items}
+        slot = parsed.get("meal_slot")
+        if slot not in ("breakfast", "lunch", "dinner", "snack"):
+            slot = None
+        return {"meal_slot": slot, "items": _resolve_parsed_meal_items(parsed.get("items") or [])}
     except Exception as e:
         logger.error(f"Meal parse error: {e}")
         raise HTTPException(status_code=503, detail="Meal parser unavailable")
+
+
+class MealPhotoRequest(BaseModel):
+    image_base64: str
+
+
+@router.post("/meals/photo")
+@limiter.limit("10/minute")
+async def parse_meal_photo(
+    request: Request,
+    data: MealPhotoRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Identifies dishes & portions from a meal/thali photo and matches verified Indian food macros."""
+    if not data.image_base64:
+        raise HTTPException(status_code=400, detail="Missing image.")
+    if len(data.image_base64) > 3_800_000:
+        raise HTTPException(status_code=413, detail="Image too large (max ~2.8 MB).")
+
+    img_uri = data.image_base64 if data.image_base64.startswith("data:") else f"data:image/jpeg;base64,{data.image_base64}"
+    prompt = (
+        "Identify each visible food dish in this meal photo and estimate realistic grams per item. "
+        "Return ONLY valid JSON:\n"
+        '{"meal_slot": "breakfast"|"lunch"|"dinner"|"snack"|null, '
+        '"items": [{"name": "string", "grams": number, "calories": number, "protein": number, '
+        '"carbs": number, "fat": number, "fiber": number}]}'
+    )
+    try:
+        resp = await _groq_chat_with_retry(
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                ],
+            }],
+            model="meta-llama/llama-4-scout-17b-16e-instruct",
+            response_format={"type": "json_object"},
+        )
+        parsed = json.loads(resp.choices[0].message.content or "{}")
+        slot = parsed.get("meal_slot") if parsed.get("meal_slot") in ("breakfast", "lunch", "dinner", "snack") else None
+        return {"meal_slot": slot, "items": _resolve_parsed_meal_items(parsed.get("items") or [])}
+    except Exception as e:
+        logger.error(f"Meal photo parse error: {e}")
+        raise HTTPException(status_code=503, detail="Could not analyze meal photo.")
 
 
 class OcrProductRequest(BaseModel):

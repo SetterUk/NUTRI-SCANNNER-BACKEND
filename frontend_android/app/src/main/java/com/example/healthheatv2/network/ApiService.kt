@@ -58,13 +58,21 @@ data class MealParseRequest(
     @SerializedName("text") val text: String
 )
 data class ParsedMealItemDto(
+    @SerializedName("food_id") val foodId: String? = null,
     @SerializedName("name") val name: String,
     @SerializedName("grams") val grams: Float,
     @SerializedName("calories") val calories: Float,
     @SerializedName("protein") val protein: Float,
     @SerializedName("carbs") val carbs: Float,
     @SerializedName("fat") val fat: Float,
-    @SerializedName("fiber") val fiber: Float
+    @SerializedName("fiber") val fiber: Float,
+    @SerializedName("iron") val iron: Float = 0f,
+    @SerializedName("calcium") val calcium: Float = 0f,
+    @SerializedName("zinc") val zinc: Float = 0f,
+    @SerializedName("b12") val b12: Float = 0f,
+    @SerializedName("vitamin_d") val vitaminD: Float = 0f,
+    @SerializedName("folate") val folate: Float = 0f,
+    @SerializedName("is_estimated") val isEstimated: Boolean = true
 )
 data class MealParseResponse(
     @SerializedName("meal_slot") val mealSlot: String? = null,

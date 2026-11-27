@@ -91,6 +91,8 @@ private fun CameraPreviewWithOverlay(
     }
 
     var isFlashOn by remember { mutableStateOf(false) }
+    var pendingBarcode by remember { mutableStateOf("") }
+    var confirmCount by remember { mutableStateOf(0) }
 
     val cameraController = remember {
         LifecycleCameraController(context).apply {
@@ -108,9 +110,20 @@ private fun CameraPreviewWithOverlay(
                         val barcodes = result.getValue(barcodeScanner)
                         if (!barcodes.isNullOrEmpty()) {
                             val rawValue = barcodes.first().rawValue
-                            if ((rawValue != null) && (rawValue != lastDetectedBarcode)) {
-                                lastDetectedBarcode = rawValue
-                                viewModel.lookupBarcode(rawValue)
+                            if (rawValue != null && rawValue != lastDetectedBarcode && isValidGtin(rawValue)) {
+                                // Require 2 consecutive identical frames to filter out glare/partial misreads
+                                if (rawValue == pendingBarcode) {
+                                    confirmCount++
+                                } else {
+                                    pendingBarcode = rawValue
+                                    confirmCount = 1
+                                }
+                                if (confirmCount >= 2) {
+                                    lastDetectedBarcode = rawValue
+                                    pendingBarcode = ""
+                                    confirmCount = 0
+                                    viewModel.lookupBarcode(rawValue)
+                                }
                             }
                         }
                     }
@@ -443,5 +456,17 @@ private fun PermissionRequestScreen(onRequestPermission: () -> Unit) {
 @Composable
 private fun PermissionRationaleScreen(onRequestPermission: () -> Unit) {
     PermissionRequestScreen(onRequestPermission = onRequestPermission)
+}
+
+private fun isValidGtin(code: String): Boolean {
+    if (code.length !in listOf(8, 12, 13, 14) || !code.all { it.isDigit() }) return false
+    val digits = code.map { it - '0' }
+    val check = digits.last()
+    var sum = 0
+    for (i in 0 until digits.size - 1) {
+        val posFromRight = digits.size - 1 - i
+        sum += digits[i] * if (posFromRight % 2 == 1) 3 else 1
+    }
+    return (10 - (sum % 10)) % 10 == check
 }
 

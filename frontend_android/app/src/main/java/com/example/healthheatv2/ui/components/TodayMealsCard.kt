@@ -35,16 +35,25 @@ fun TodayMealsCard(
     val colors = LocalAppColors.current
     val scope = rememberCoroutineScope()
     var input by remember { mutableStateOf("") }
+    var selectedSlot by remember { mutableStateOf("auto") }
     var busy by remember { mutableStateOf(false) }
     var resultLine by remember { mutableStateOf<String?>(null) }
 
     fun submit() {
         val text = input.trim()
         if (text.isBlank() || busy) return
+        val effectiveText = if (selectedSlot == "auto") text else "$text for $selectedSlot"
         busy = true
         scope.launch {
-            resultLine = try { onAdd(text) } catch (e: Exception) { "Couldn't log that: ${e.message}" }
-            input = ""
+            var ok = false
+            resultLine = try {
+                val msg = onAdd(effectiveText)
+                ok = !msg.startsWith("Couldn't") && !msg.startsWith("No matching")
+                msg
+            } catch (e: Exception) {
+                "Couldn't log that: ${e.message}"
+            }
+            if (ok) input = ""
             busy = false
         }
     }
@@ -60,7 +69,19 @@ fun TodayMealsCard(
                 Text("Today's Meals", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Text("${meals.sumOf { it.calories.toDouble() }.toInt()} kcal", color = colors.textSecondary, fontSize = 14.sp)
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
+
+            // Meal slot selector chips
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("auto" to "Auto", "breakfast" to "Breakfast", "lunch" to "Lunch", "snack" to "Snack", "dinner" to "Dinner").forEach { (key, label) ->
+                    FilterChip(
+                        selected = selectedSlot == key,
+                        onClick = { selectedSlot = key },
+                        label = { Text(label, fontSize = 11.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
 
             OutlinedTextField(
                 value = input,
@@ -111,8 +132,8 @@ fun TodayMealsCard(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(meal.foodName, color = colors.textPrimary, fontSize = 15.sp)
                                     Text(
-                                        "${meal.quantity.toInt()}g · ${meal.calories.toInt()} kcal · ${meal.protein.toInt()}g protein" +
-                                            if (meal.isEstimated) " · estimated" else "",
+                                        "${meal.quantity.toInt()}g · ${meal.calories.toInt()} kcal · P ${meal.protein.toInt()}g · C ${meal.carbs.toInt()}g · F ${meal.fat.toInt()}g" +
+                                            if (meal.isEstimated) " · est." else "",
                                         color = if (meal.isEstimated) colors.accentAmber else colors.textSecondary,
                                         fontSize = 12.sp
                                     )

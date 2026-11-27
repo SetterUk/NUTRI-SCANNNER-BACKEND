@@ -214,53 +214,24 @@ class NutritionEngine(
         val preferVeg = userProfile.dietType != "omnivore"
         val outcomes = mutableListOf<LogOutcome>()
 
-        // When signed in, use the AI Indian/global meal parser first so multi-item meals
-        // and dishes outside the 140-item local DB get realistic portion weights & macros.
+        // When signed in, use the AI + verified Indian Food DB parser (/api/meals/parse) with an 8s timeout.
         if (com.example.healthheatv2.network.RetrofitClient.authToken != null && aiEstimate == null) {
             try {
-                val aiParsed = com.example.healthheatv2.network.RetrofitClient.apiService.parseMeal(
-                    com.example.healthheatv2.network.MealParseRequest(text)
-                )
-                if (aiParsed.items.isNotEmpty()) {
+                val aiParsed = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                    com.example.healthheatv2.network.RetrofitClient.apiService.parseMeal(
+                        com.example.healthheatv2.network.MealParseRequest(text)
+                    )
+                }
+                if (aiParsed != null && aiParsed.items.isNotEmpty()) {
                     val resolvedSlot = mealSlotOverride ?: aiParsed.mealSlot ?: slot
                     for (it in aiParsed.items) {
-                        val match = m.best(it.name, preferVeg)
-                        if (match != null) {
-                            val food = match.food
-                            val servingG = Regex("(\\d+(?:\\.\\d+)?)\\s*(?:g|gm|gms|ml)\\b", RegexOption.IGNORE_CASE)
-                                .find(food.portion_size)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { g -> g > 0f } ?: 100f
-                            val grams = it.grams.takeIf { g -> g > 0f } ?: servingG
-                            val k = grams / servingG
+                        if (!it.isEstimated && !it.foodId.isNullOrBlank()) {
                             db.mealLogDao().insertMeal(
                                 LoggedMeal(
                                     date = System.currentTimeMillis(),
                                     mealSlot = resolvedSlot,
-                                    foodId = food.id,
-                                    foodName = food.food_name,
-                                    quantity = grams,
-                                    unit = "g",
-                                    calories = food.energy_kcal * k,
-                                    protein = food.protein_g * k,
-                                    carbs = food.carbs_g * k,
-                                    fat = food.fat_g * k,
-                                    fiber = food.fiber_g * k,
-                                    iron = food.iron_mg * k,
-                                    calcium = food.calcium_mg * k,
-                                    zinc = food.zinc_mg * k,
-                                    b12 = food.b12_mcg * k,
-                                    vitaminD = food.vitamin_d_iu * k,
-                                    folate = food.folate_mcg * k
-                                )
-                            )
-                            outcomes += LogOutcome.Matched(food.food_name, grams, food.energy_kcal * k)
-                        } else {
-                            val label = it.name.replaceFirstChar { c -> c.uppercase() }
-                            db.mealLogDao().insertMeal(
-                                LoggedMeal(
-                                    date = System.currentTimeMillis(),
-                                    mealSlot = resolvedSlot,
-                                    foodId = "ai_meal_${System.currentTimeMillis()}_${label.hashCode()}",
-                                    foodName = label,
+                                    foodId = it.foodId,
+                                    foodName = it.name,
                                     quantity = it.grams,
                                     unit = "g",
                                     calories = it.calories,
@@ -268,15 +239,73 @@ class NutritionEngine(
                                     carbs = it.carbs,
                                     fat = it.fat,
                                     fiber = it.fiber,
-                                    iron = 0f, calcium = 0f, zinc = 0f, b12 = 0f, vitaminD = 0f, folate = 0f,
-                                    isEstimated = true
+                                    iron = it.iron,
+                                    calcium = it.calcium,
+                                    zinc = it.zinc,
+                                    b12 = it.b12,
+                                    vitaminD = it.vitaminD,
+                                    folate = it.folate,
+                                    isEstimated = false
                                 )
                             )
-                            outcomes += LogOutcome.Estimated(label, it.grams, it.calories)
+                            outcomes += LogOutcome.Matched(it.name, it.grams, it.calories)
+                        } else {
+                            val match = m.best(it.name, preferVeg)
+                            if (match != null) {
+                                val food = match.food
+                                val servingG = Regex("(\\d+(?:\\.\\d+)?)\\s*(?:g|gm|gms|ml)\\b", RegexOption.IGNORE_CASE)
+                                    .find(food.portion_size)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { g -> g > 0f } ?: 100f
+                                val grams = it.grams.takeIf { g -> g > 0f } ?: servingG
+                                val k = grams / servingG
+                                db.mealLogDao().insertMeal(
+                                    LoggedMeal(
+                                        date = System.currentTimeMillis(),
+                                        mealSlot = resolvedSlot,
+                                        foodId = food.id,
+                                        foodName = food.food_name,
+                                        quantity = grams,
+                                        unit = "g",
+                                        calories = food.energy_kcal * k,
+                                        protein = food.protein_g * k,
+                                        carbs = food.carbs_g * k,
+                                        fat = food.fat_g * k,
+                                        fiber = food.fiber_g * k,
+                                        iron = food.iron_mg * k,
+                                        calcium = food.calcium_mg * k,
+                                        zinc = food.zinc_mg * k,
+                                        b12 = food.b12_mcg * k,
+                                        vitaminD = food.vitamin_d_iu * k,
+                                        folate = food.folate_mcg * k
+                                    )
+                                )
+                                outcomes += LogOutcome.Matched(food.food_name, grams, food.energy_kcal * k)
+                            } else {
+                                val label = it.name.replaceFirstChar { c -> c.uppercase() }
+                                db.mealLogDao().insertMeal(
+                                    LoggedMeal(
+                                        date = System.currentTimeMillis(),
+                                        mealSlot = resolvedSlot,
+                                        foodId = "ai_meal_${System.currentTimeMillis()}_${label.hashCode()}",
+                                        foodName = label,
+                                        quantity = it.grams,
+                                        unit = "g",
+                                        calories = it.calories,
+                                        protein = it.protein,
+                                        carbs = it.carbs,
+                                        fat = it.fat,
+                                        fiber = it.fiber,
+                                        iron = 0f, calcium = 0f, zinc = 0f, b12 = 0f, vitaminD = 0f, folate = 0f,
+                                        isEstimated = true
+                                    )
+                                )
+                                outcomes += LogOutcome.Estimated(label, it.grams, it.calories)
+                            }
                         }
                     }
                     return outcomes
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Offline or timeout — fall back seamlessly to local MealTextParser + FoodMatcher.
             }

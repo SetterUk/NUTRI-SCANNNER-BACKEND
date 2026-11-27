@@ -182,3 +182,17 @@ def test_groq_chat_with_retry_rotates_on_401_and_429(monkeypatch):
     assert res.choices[0].message.content == "ok"
     assert calls == ["401", "429", "ok"]
     assert marked == [("401", 86400.0), ("429", 60.0)]
+
+
+def test_meal_catalog_matches_indian_dishes_and_search():
+    from app.services.meal_catalog import match_food, search_foods
+
+    dal = match_food("masoor ki daal")
+    assert dal is not None and dal["id"] == "dal_masoor_cooked"
+
+    paratha = match_food("Aloo Paratha")
+    assert paratha is not None and paratha["id"] == "paratha_aloo" and paratha["serving_size_g"] == 120
+
+    hits = search_foods("biryani", limit=5)
+    assert any("biryani" in h["name"].lower() for h in hits)
+

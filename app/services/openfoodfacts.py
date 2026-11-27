@@ -195,7 +195,7 @@ async def search_category_candidates(category_tag: str, exclude_code: str,
         "q": f'categories_tags:"{category_tag}" AND countries_tags:"en:india"',
         "page_size": page_size,
         "fields": _SEARCH_FIELDS,
-        "sort_by": "nutriscore_score",
+        "sort_by": "unique_scans_n",
     }
     try:
         async with httpx.AsyncClient(headers=HEADERS) as client:
