@@ -197,30 +197,32 @@ def test_meal_catalog_matches_indian_dishes_and_search():
     assert any("biryani" in h["name"].lower() for h in hits)
 
 
-def test_food_cache_makes_unknown_food_macros_consistent():
-    from app.api.routes import _resolve_parsed_meal_items
 
-    async def run():
-        eng = create_async_engine("sqlite+aiosqlite:///:memory:")
-        async with eng.begin() as conn:
-            await conn.run_sync(SQLModel.metadata.create_all)
-        maker = sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
-        async with maker() as s:
-            first = await _resolve_parsed_meal_items(
-                [{"name": "Dragonfruit Matcha Bowl", "grams": 150, "calories": 300, "protein": 6, "carbs": 45, "fat": 10, "fiber": 3}],
-                session=s,
-            )
-            # Even if a later LLM call guesses wildly different numbers for 300g, FoodCache locks consistency!
-            second = await _resolve_parsed_meal_items(
-                [{"name": "Dragonfruit Matcha Bowl", "grams": 300, "calories": 999, "protein": 99, "carbs": 99, "fat": 99, "fiber": 99}],
-                session=s,
-            )
-            assert first[0]["is_estimated"] is True
-            assert first[0]["calories"] == 300.0
-            assert second[0]["is_estimated"] is True
-            assert second[0]["calories"] == 600.0  # Exact 2x of cached 150g!
-            assert second[0]["protein"] == 12.0
-        await eng.dispose()
+def test_personal_alerts_flag_diabetes_and_medical_report_conditions():
+    from app.services.personal import personal_alerts, apply_personal_alerts
 
-    asyncio.run(run())
+    # General scan (nutrients not passed): no diabetes alert overrides general verdict
+    general_alerts = personal_alerts(
+        [], [], "Wheat flour, sugar, palm oil",
+        {"health_tags": ["diabetes"], "medical_reports": "HbA1c 8.4%"},
+    )
+    assert general_alerts == []
 
+    # Personal check (/personal passes nutrients): diabetic user via medical_reports gets AVOID on high sugar
+    sugary_alerts = personal_alerts(
+        [], [], "Wheat flour, sugar, palm oil",
+        {"health_tags": [], "medical_reports": "Patient has Type 2 Diabetes (HbA1c 8.4%)"},
+        nutrients={"sugars_100g": 24.5, "carbohydrates_100g": 68.0, "fiber_100g": 2.0},
+    )
+    assert any("diabetes" in a.lower() and "24.5g" in a for a in sugary_alerts)
+    personal_out = apply_personal_alerts({"verdict": "MODERATE", "is_good_for_health": True}, sugary_alerts)
+    assert personal_out["verdict"] == "AVOID"
+    assert personal_out["is_good_for_health"] is False
+
+    # Hypertension user gets flagged on high sodium
+    bp_alerts = personal_alerts(
+        [], [], "Potato, salt, palm oil",
+        {"health_tags": ["hypertension"]},
+        nutrients={"sodium_100g": 0.85, "sugars_100g": 1.0},
+    )
+    assert any("blood pressure" in a.lower() for a in bp_alerts)

@@ -373,7 +373,9 @@ async def scan_product_personal(
     # Allergy/diet checks read ingredients and allergen tags, not the score, so they run even
     # when nutrition facts (and therefore the score) are missing.
     allergens = extract_allergens(product.ingredients_text or "", product.allergens)
-    alerts = personal_alerts(allergens, product.diet_tags, product.ingredients_text, profile_ctx)
+    alerts = personal_alerts(
+        allergens, product.diet_tags, product.ingredients_text, profile_ctx, nutrients=product.nutrients
+    )
     response_data = apply_personal_alerts(response_data, alerts)
     return response_data
 
@@ -476,6 +478,7 @@ def _profile_context(profile: Optional[UserProfile]) -> dict:
         "health_tags": profile.health_tags or [],
         "allergies": profile.allergies or [],
         "health_goals": profile.health_goals,
+        "medical_reports": (profile.medical_reports or "").strip()[:1500] or None,
     }
 
 
