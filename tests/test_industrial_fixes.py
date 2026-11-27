@@ -196,3 +196,31 @@ def test_meal_catalog_matches_indian_dishes_and_search():
     hits = search_foods("biryani", limit=5)
     assert any("biryani" in h["name"].lower() for h in hits)
 
+
+def test_food_cache_makes_unknown_food_macros_consistent():
+    from app.api.routes import _resolve_parsed_meal_items
+
+    async def run():
+        eng = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with eng.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        maker = sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
+        async with maker() as s:
+            first = await _resolve_parsed_meal_items(
+                [{"name": "Dragonfruit Matcha Bowl", "grams": 150, "calories": 300, "protein": 6, "carbs": 45, "fat": 10, "fiber": 3}],
+                session=s,
+            )
+            # Even if a later LLM call guesses wildly different numbers for 300g, FoodCache locks consistency!
+            second = await _resolve_parsed_meal_items(
+                [{"name": "Dragonfruit Matcha Bowl", "grams": 300, "calories": 999, "protein": 99, "carbs": 99, "fat": 99, "fiber": 99}],
+                session=s,
+            )
+            assert first[0]["is_estimated"] is True
+            assert first[0]["calories"] == 300.0
+            assert second[0]["is_estimated"] is True
+            assert second[0]["calories"] == 600.0  # Exact 2x of cached 150g!
+            assert second[0]["protein"] == 12.0
+        await eng.dispose()
+
+    asyncio.run(run())
+

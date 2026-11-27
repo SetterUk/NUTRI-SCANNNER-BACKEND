@@ -90,3 +90,16 @@ class ProductContribution(SQLModel, table=True):
     payload: Dict[str, Any] = Field(default={}, sa_type=JSON)
     status: str = Field(default="pending")  # "pending" | "applied"
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class FoodCache(SQLModel, table=True):
+    """Cached per-100g macros for universal foods outside the static Indian catalog, so repeat logs never vary."""
+    normalized_name: str = Field(primary_key=True)
+    display_name: str
+    default_serving_g: float = Field(default=100.0)
+    kcal_100g: float = Field(default=0.0)
+    protein_100g: float = Field(default=0.0)
+    carbs_100g: float = Field(default=0.0)
+    fat_100g: float = Field(default=0.0)
+    fiber_100g: float = Field(default=0.0)
+    created_at: datetime = Field(default_factory=datetime.utcnow)

@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
-from app.models.products import Product, UserAddedProduct, PersonalizedAnalysis, ProductContribution
+from app.models.products import Product, UserAddedProduct, PersonalizedAnalysis, ProductContribution, FoodCache
 from app.services.openfoodfacts import (
     MISSING_NUTRITION_MESSAGE, OFFUnavailable, get_product_from_api, has_real_nutrients,
 )
@@ -912,9 +912,9 @@ async def search_meal_foods(q: str = "", limit: int = 12):
     return {"items": results}
 
 
-def _resolve_parsed_meal_items(raw_items: list) -> list:
-    """Matches AI-extracted food items against the verified Indian food catalog for accurate macros & micros."""
-    from app.services.meal_catalog import match_food
+async def _resolve_parsed_meal_items(raw_items: list, session: Optional[AsyncSession] = None) -> list:
+    """Matches AI-extracted food items against the verified Indian food catalog, then FoodCache for consistency."""
+    from app.services.meal_catalog import match_food, _norm
     resolved = []
     for it in (raw_items or []):
         if not isinstance(it, dict) or not it.get("name"):
@@ -949,23 +949,56 @@ def _resolve_parsed_meal_items(raw_items: list) -> list:
                 "is_estimated": False,
             })
         else:
-            def _num(key):
-                try:
-                    return max(0.0, float(it.get(key) or 0.0))
-                except (TypeError, ValueError):
-                    return 0.0
-            resolved.append({
-                "food_id": None,
-                "name": name,
-                "grams": round(grams, 1),
-                "calories": round(_num("calories"), 1),
-                "protein": round(_num("protein"), 1),
-                "carbs": round(_num("carbs"), 1),
-                "fat": round(_num("fat"), 1),
-                "fiber": round(_num("fiber"), 1),
-                "iron": 0.0, "calcium": 0.0, "zinc": 0.0, "b12": 0.0, "vitamin_d": 0.0, "folate": 0.0,
-                "is_estimated": True,
-            })
+            norm_key = _norm(name)[:80]
+            cached_food = None
+            if session is not None and norm_key:
+                cached_food = (await session.execute(select(FoodCache).where(FoodCache.normalized_name == norm_key))).scalars().first()
+            if cached_food:
+                scale = grams / 100.0
+                resolved.append({
+                    "food_id": f"cache:{norm_key}",
+                    "name": cached_food.display_name,
+                    "grams": round(grams, 1),
+                    "calories": round(cached_food.kcal_100g * scale, 1),
+                    "protein": round(cached_food.protein_100g * scale, 1),
+                    "carbs": round(cached_food.carbs_100g * scale, 1),
+                    "fat": round(cached_food.fat_100g * scale, 1),
+                    "fiber": round(cached_food.fiber_100g * scale, 1),
+                    "iron": 0.0, "calcium": 0.0, "zinc": 0.0, "b12": 0.0, "vitamin_d": 0.0, "folate": 0.0,
+                    "is_estimated": True,
+                })
+            else:
+                def _num(key):
+                    try:
+                        return max(0.0, float(it.get(key) or 0.0))
+                    except (TypeError, ValueError):
+                        return 0.0
+                cal, prot, carb, fat, fib = _num("calories"), _num("protein"), _num("carbs"), _num("fat"), _num("fiber")
+                if session is not None and norm_key and cal > 0:
+                    factor = 100.0 / grams
+                    session.add(FoodCache(
+                        normalized_name=norm_key,
+                        display_name=name,
+                        default_serving_g=round(grams, 1),
+                        kcal_100g=round(cal * factor, 2),
+                        protein_100g=round(prot * factor, 2),
+                        carbs_100g=round(carb * factor, 2),
+                        fat_100g=round(fat * factor, 2),
+                        fiber_100g=round(fib * factor, 2),
+                    ))
+                    await session.commit()
+                resolved.append({
+                    "food_id": f"cache:{norm_key}" if norm_key else None,
+                    "name": name,
+                    "grams": round(grams, 1),
+                    "calories": round(cal, 1),
+                    "protein": round(prot, 1),
+                    "carbs": round(carb, 1),
+                    "fat": round(fat, 1),
+                    "fiber": round(fib, 1),
+                    "iron": 0.0, "calcium": 0.0, "zinc": 0.0, "b12": 0.0, "vitamin_d": 0.0, "folate": 0.0,
+                    "is_estimated": True,
+                })
     return resolved
 
 
@@ -974,9 +1007,10 @@ def _resolve_parsed_meal_items(raw_items: list) -> list:
 async def parse_meal_text(
     request: Request,
     data: MealParseRequest,
+    session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """AI-powered Indian & global multi-item meal parser backed by verified IFCT/INDB food catalog."""
+    """AI-powered Indian & global multi-item meal parser backed by verified IFCT/INDB food catalog + FoodCache."""
     text = (data.text or "").strip()[:500]
     if not text:
         raise HTTPException(status_code=400, detail="Meal text cannot be empty")
@@ -1000,12 +1034,13 @@ async def parse_meal_text(
             model="openai/gpt-oss-120b",
             response_format={"type": "json_object"},
             reasoning_effort="low",
+            temperature=0,
         )
         parsed = json.loads(resp.choices[0].message.content or "{}")
         slot = parsed.get("meal_slot")
         if slot not in ("breakfast", "lunch", "dinner", "snack"):
             slot = None
-        return {"meal_slot": slot, "items": _resolve_parsed_meal_items(parsed.get("items") or [])}
+        return {"meal_slot": slot, "items": await _resolve_parsed_meal_items(parsed.get("items") or [], session=session)}
     except Exception as e:
         logger.error(f"Meal parse error: {e}")
         raise HTTPException(status_code=503, detail="Meal parser unavailable")
@@ -1020,6 +1055,7 @@ class MealPhotoRequest(BaseModel):
 async def parse_meal_photo(
     request: Request,
     data: MealPhotoRequest,
+    session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
     """Identifies dishes & portions from a meal/thali photo and matches verified Indian food macros."""
@@ -1047,10 +1083,11 @@ async def parse_meal_photo(
             }],
             model="meta-llama/llama-4-scout-17b-16e-instruct",
             response_format={"type": "json_object"},
+            temperature=0,
         )
         parsed = json.loads(resp.choices[0].message.content or "{}")
         slot = parsed.get("meal_slot") if parsed.get("meal_slot") in ("breakfast", "lunch", "dinner", "snack") else None
-        return {"meal_slot": slot, "items": _resolve_parsed_meal_items(parsed.get("items") or [])}
+        return {"meal_slot": slot, "items": await _resolve_parsed_meal_items(parsed.get("items") or [], session=session)}
     except Exception as e:
         logger.error(f"Meal photo parse error: {e}")
         raise HTTPException(status_code=503, detail="Could not analyze meal photo.")
