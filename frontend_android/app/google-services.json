@@ -41,6 +41,35 @@
           ]
         }
       }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:637255913649:android:06bf46b8c7138b91c51290",
+        "android_client_info": {
+          "package_name": "in.healthheat.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "637255913649-a4i4r1bqd74319livs80vos9ico5mcm3.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD-IZkzQ8mbzHKlS5-VVRBhjHwN7_-nne0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "637255913649-a4i4r1bqd74319livs80vos9ico5mcm3.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
     }
   ],
   "configuration_version": "1"

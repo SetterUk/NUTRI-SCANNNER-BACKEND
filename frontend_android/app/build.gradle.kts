@@ -21,7 +21,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.example.healthheatv2"
+        applicationId = "in.healthheat.app"
         minSdk = 26
         // Google Play requires new apps and updates to target API 36 (Android 16) from 31 Aug 2026.
         targetSdk = 36
