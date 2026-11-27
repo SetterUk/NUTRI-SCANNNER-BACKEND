@@ -1,5 +1,7 @@
 package com.example.healthheatv2.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -31,6 +34,7 @@ import com.example.healthheatv2.ui.theme.AppColors
 import com.example.healthheatv2.ui.theme.LocalAppColors
 import com.example.healthheatv2.ui.viewmodel.AuthViewModel
 import com.example.healthheatv2.mapNetworkProfileToLocal
+import com.example.healthheatv2.utils.PdfUtil
 import kotlinx.coroutines.launch
 import com.example.healthheatv2.network.RetrofitClient
 
@@ -42,6 +46,7 @@ fun ProfileScreen(
     onAccountDeleted: () -> Unit = {}
 ) {
     val colors = LocalAppColors.current
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
     val userProfile by authViewModel.userProfile.collectAsState()
@@ -51,6 +56,7 @@ fun ProfileScreen(
     var weight by remember { mutableStateOf(userProfile?.weightKg?.toString() ?: "") }
     var height by remember { mutableStateOf(userProfile?.height?.toString() ?: "") }
     var allergies by remember { mutableStateOf(userProfile?.allergies?.joinToString(", ") ?: "") }
+    var medicalReports by remember { mutableStateOf(userProfile?.medicalReports ?: "") }
     // Canonical goal key + condition keys (older profiles stored free text; the normalizer reads both).
     var healthGoals by remember { mutableStateOf(com.example.healthheatv2.services.ProfileNormalizer.goal(userProfile?.healthGoals, userProfile?.dietaryPreferences)) }
     var selectedConditions by remember {
@@ -64,6 +70,19 @@ fun ProfileScreen(
     var isSaving by remember { mutableStateOf(false) }
     var saveMessage by remember { mutableStateOf<String?>(null) }
     var isSuccessMessage by remember { mutableStateOf(true) }
+
+    val pdfLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val text = PdfUtil.extractTextFromPdf(context, uri)
+                if (text.isNotBlank()) {
+                    medicalReports = if (medicalReports.isBlank()) text else "$medicalReports\n\n$text"
+                } else {
+                    saveMessage = "Failed: Could not extract text from PDF."
+                }
+            }
+        }
+    }
 
     val currentUser = remember {
         try {
@@ -87,6 +106,7 @@ fun ProfileScreen(
             weight = profile.weightKg?.toString() ?: ""
             height = profile.height?.toString() ?: ""
             allergies = profile.allergies?.joinToString(", ") ?: ""
+            medicalReports = profile.medicalReports ?: ""
             healthGoals = com.example.healthheatv2.services.ProfileNormalizer.goal(profile.healthGoals, profile.dietaryPreferences)
             selectedConditions = com.example.healthheatv2.services.ProfileNormalizer.healthTags(profile.healthTags, profile.dietaryPreferences, profile.healthGoals).toSet()
             selectedDiet = profile.dietaryPreferences.takeIf { !it.isNullOrBlank() && it in diets } ?: "None"
@@ -439,6 +459,34 @@ fun ProfileScreen(
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(24.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Medical Reports (Optional)", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = { pdfLauncher.launch("application/pdf") }) {
+                            Text("Upload PDF", color = colors.accentBlue, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = medicalReports,
+                        onValueChange = { medicalReports = it },
+                        label = { Text("Paste or Upload Doctor's Notes / Blood Test Results") },
+                        modifier = Modifier.fillMaxWidth().height(130.dp),
+                        maxLines = 6,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.accentBlue,
+                            unfocusedBorderColor = colors.border,
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary,
+                            cursorColor = colors.accentBlue
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
                     Spacer(modifier = Modifier.height(32.dp))
 
                     if (saveMessage != null) {
@@ -468,6 +516,7 @@ fun ProfileScreen(
                                     else emptyList<String>()
                                     profileData["health_goals"] = healthGoals
                                     profileData["health_tags"] = selectedConditions.toList()
+                                    profileData["medical_reports"] = medicalReports
 
                                     RetrofitClient.apiService.updateProfile(profileData)
                                     authViewModel.fetchProfile()
@@ -535,6 +584,14 @@ fun ProfileScreen(
                     ProfileInfoCard(
                         label = "Activity Level",
                         value = if (activityLevel != "Prefer not to say") activityLevel else "Not set",
+                        colors = colors
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    ProfileInfoCard(
+                        label = "Medical Reports",
+                        value = if (medicalReports.isNotBlank()) {
+                            medicalReports.take(120) + if (medicalReports.length > 120) "..." else ""
+                        } else "None uploaded (tap Edit to upload PDF)",
                         colors = colors
                     )
                     Spacer(modifier = Modifier.height(24.dp))
