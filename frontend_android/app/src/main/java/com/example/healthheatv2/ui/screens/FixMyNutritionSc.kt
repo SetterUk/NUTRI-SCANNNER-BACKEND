@@ -121,8 +121,9 @@ fun FixMyNutritionSc(
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
                             )
+                            val deficitText = if (gap.gap < 10f) String.format(java.util.Locale.US, "%.1f", gap.gap) else "${kotlin.math.round(gap.gap).toInt()}"
                             Text(
-                                text = "${gap.gap.toInt()}${gap.unit} ${gap.nutrient}",
+                                text = "$deficitText ${gap.unit} ${gap.nutrient}",
                                 color = colors.textPrimary,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold
@@ -166,7 +167,7 @@ fun FixMyNutritionSc(
                 }
             } else {
                 items(candidates) { candidate ->
-                    MealCandidateCard(candidate)
+                    MealCandidateCard(candidate, gap.unit)
                 }
             }
         }
@@ -174,7 +175,7 @@ fun FixMyNutritionSc(
 }
 
 @Composable
-fun MealCandidateCard(candidate: MealCandidate) {
+fun MealCandidateCard(candidate: MealCandidate, unit: String) {
     val colors = LocalAppColors.current
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -204,13 +205,18 @@ fun MealCandidateCard(candidate: MealCandidate) {
                 }
                 
                 // Gain Badge
+                val gainText = if (candidate.gapReduced < 10f) {
+                    String.format(java.util.Locale.US, "%.1f", candidate.gapReduced)
+                } else {
+                    "${kotlin.math.round(candidate.gapReduced).toInt()}"
+                }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = colors.accentGreenSubtle,
                     border = BorderStroke(1.dp, colors.accentGreen.copy(alpha = 0.3f))
                 ) {
                     Text(
-                        text = "+${candidate.gapReduced.toInt()}g",
+                        text = "+$gainText $unit",
                         color = colors.accentGreen,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),

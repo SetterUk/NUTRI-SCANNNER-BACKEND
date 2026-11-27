@@ -459,8 +459,9 @@ class NutritionEngine(
         // Rank by how far behind each nutrient is, not by raw amount: the units differ (a 1,800 kcal
         // gap always "beat" a 40 g protein gap). Calories are a budget, not something to chase.
         val behind = gaps.filter { it.nutrient != "Calories" && it.gap > 0f }.sortedBy { it.percentageOfTarget }
-        val topThree = behind.take(3)
-        val actionable = behind.firstOrNull()
+        val reliableBehind = behind.filter { it.nutrient in setOf("Protein", "Fiber", "Iron", "Calcium", "Zinc") }
+        val topThree = (reliableBehind.ifEmpty { behind }).take(3)
+        val actionable = reliableBehind.firstOrNull() ?: behind.firstOrNull()
         
         return GapAnalysis(
             gaps = gaps,
