@@ -137,3 +137,17 @@ def test_trans_fat_in_zero_tolerance_groups_scores_instead_of_crashing(categorie
     result = score(nutrients=nutrients, categories=categories)
     assert 0 <= result.health_score <= 100
     assert any("trans fat" in str(d).lower() for d in result.deductions)
+
+
+def test_missing_salt_or_sugar_caps_the_score_at_okay():
+    # Real refill case: Doki chicken jerky, 192 kcal, no salt or sugar in the data -> scored 87 GREAT.
+    from app.services.scoring import PARTIAL_LABEL_CAP
+    base = dict(nova_group=None, nutri_score=None, additives_tags=[], nutrient_levels={},
+                ingredients=["Chicken", "Spices"], ingredients_text="Chicken (90%), spices",
+                categories="en:meats", serving_size="30 g", product_name="Chicken Jerky")
+    partial = compute_health_score(nutrients={"energy-kcal_100g": 192, "proteins_100g": 40, "fat_100g": 3}, **base)
+    assert partial.health_score <= PARTIAL_LABEL_CAP and partial.verdict == "OKAY"
+    assert any("not listed" in c for c in partial.concerns)
+    full = compute_health_score(nutrients={"energy-kcal_100g": 192, "proteins_100g": 40, "fat_100g": 3,
+                                           "sugars_100g": 1, "salt_100g": 0.5}, **base)
+    assert full.health_score > partial.health_score

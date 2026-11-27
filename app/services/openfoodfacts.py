@@ -54,9 +54,115 @@ async def get_product_from_api(barcode: str, retries: int = 1) -> Optional[Dict[
     raise OFFUnavailable(str(last_error))
 
 
+# OFF product schema 1003 (2026) replaced the flat `nutriments` dict with
+# `nutrition.aggregated_set`; bulk dumps carry the new layout for migrated products.
+_UNIT_TO_GRAMS = {"g": 1.0, "mg": 1e-3, "µg": 1e-6, "μg": 1e-6, "mcg": 1e-6, "ug": 1e-6}
+_ESTIMATE_KEYS = ("fruits-vegetables-nuts", "fruits-vegetables-legumes")
+
+
+MISSING_NUTRITION_MESSAGE = (
+    "Nutrition facts are missing for this product. Snap the back label to get a verified score."
+)
+
+
+# Values printed on a nutrition label. OFF's v2 view also carries ingredient-based estimates
+# (e.g. added-sugars_100g, fruit/veg %) as plain keys; those alone are not label facts.
+_CORE_NUTRIENTS = (
+    "energy-kcal_100g", "energy_100g", "energy-kj_100g", "fat_100g", "saturated-fat_100g",
+    "carbohydrates_100g", "sugars_100g", "proteins_100g", "salt_100g", "sodium_100g", "fiber_100g",
+)
+
+
+def has_real_nutrients(nutrients: Any) -> bool:
+    """True when at least one nutrition-label value (energy, fat, sugar, salt, ...) is present."""
+    return isinstance(nutrients, dict) and any(nutrients.get(k) is not None for k in _CORE_NUTRIENTS)
+
+
+def _nutrients_from_set(nset: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, entry in (nset.get("nutrients") or {}).items():
+        if not isinstance(entry, dict) or entry.get("value") is None:
+            continue
+        try:
+            value = float(entry["value"])
+        except (TypeError, ValueError):
+            continue
+        unit = (entry.get("unit") or "").strip()
+        if entry.get("source") == "estimate":
+            # Old dumps kept only the fruit/veg share estimate, under its own key.
+            if key in _ESTIMATE_KEYS:
+                out[f"{key}-estimate-from-ingredients_100g"] = value
+            continue
+        if unit in _UNIT_TO_GRAMS:
+            value *= _UNIT_TO_GRAMS[unit]
+            unit = "g"
+        elif key == "energy" and unit == "kcal":
+            out.setdefault("energy-kcal_100g", value)
+            value, unit = value * 4.184, "kJ"
+        out[key] = value
+        out[f"{key}_100g"] = value
+        out[f"{key}_value"] = value
+        out[f"{key}_unit"] = unit
+    return out
+
+
+def extract_nutrients(product: Dict[str, Any]) -> Dict[str, Any]:
+    """Per-100 g/ml nutrients in the classic flat `nutriments` layout, from either schema."""
+    legacy = product.get("nutriments")
+    if has_real_nutrients(legacy):
+        return legacy
+    nutrition = product.get("nutrition")
+    if not isinstance(nutrition, dict):
+        return {}
+    sets = [nutrition.get("aggregated_set")] + list(nutrition.get("input_sets") or [])
+    for nset in sets:
+        if (isinstance(nset, dict) and nset.get("per") in ("100g", "100ml")
+                and nset.get("preparation", "as_sold") == "as_sold"):
+            found = _nutrients_from_set(nset)
+            if has_real_nutrients(found):
+                return found
+    return legacy if isinstance(legacy, dict) else {}
+
+
+# Upper bounds per 100 g/ml; anything above is a data-entry error, not food.
+_NUTRIENT_LIMITS = {
+    "energy-kcal_100g": 950.0, "energy_100g": 4000.0, "energy-kj_100g": 4000.0,
+    "sugars_100g": 100.0, "salt_100g": 100.0, "sodium_100g": 40.0, "fat_100g": 100.0,
+    "saturated-fat_100g": 100.0, "proteins_100g": 100.0, "fiber_100g": 100.0,
+    "carbohydrates_100g": 100.0,
+}
+
+
+def sanitize_nutrients(raw_nutrients: Any) -> Dict[str, Any]:
+    """Drops physically impossible values (e.g. 31,000 kcal/100 g or >100 g/100 g)."""
+    if not isinstance(raw_nutrients, dict):
+        return {}
+    cleaned = dict(raw_nutrients)
+    for key, limit in _NUTRIENT_LIMITS.items():
+        if key not in cleaned:
+            continue
+        try:
+            val = float(cleaned[key])
+            bad = val < 0 or val > limit
+        except (TypeError, ValueError):
+            bad = True
+        if bad:
+            cleaned.pop(key, None)
+    if not has_real_nutrients(cleaned):
+        return {}
+    return cleaned
+
+
 def _product_fields(product: Dict[str, Any]) -> Dict[str, Any]:
+    name = (
+        product.get("product_name")
+        or product.get("product_name_en")
+        or product.get("product_name_hi")
+        or product.get("generic_name")
+        or "Unknown Product"
+    )
     return {
-        "name": product.get("product_name", "Unknown Product"),
+        "name": name,
         "brand": product.get("brands", "Unknown Brand"),
         "image_url": product.get("image_url", None),
         "image_small_url": product.get("image_front_small_url") or product.get("image_url"),
@@ -71,7 +177,7 @@ def _product_fields(product: Dict[str, Any]) -> Dict[str, Any]:
         "categories": ",".join(product.get("categories_tags") or []) or None,
         "food_groups": product.get("food_groups_tags") or [],
         "diet_tags": _diet_tags(product),
-        "nutrients": product.get("nutriments", {}),
+        "nutrients": sanitize_nutrients(extract_nutrients(product)),
         "countries": product.get("countries", ""),
         "allergens": ",".join(product.get("allergens_tags") or []) or product.get("allergens", ""),
         "additives_tags": product.get("additives_tags", []),

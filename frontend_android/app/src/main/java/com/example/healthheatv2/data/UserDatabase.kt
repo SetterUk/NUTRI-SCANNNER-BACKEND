@@ -32,7 +32,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SavedDailyPlan::class,
         WeightLog::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = true
 )
 @TypeConverters(Converters::class)
@@ -89,6 +89,17 @@ abstract class UserDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v11 -> v12: scanned_products gains `stale`. Cloud history rows (general review, no allergy
+         * check) and results from before a profile change are marked stale, so opening them
+         * fetches a fresh personal result instead of trusting the saved one.
+         */
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE scanned_products ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getDatabase(context: Context): UserDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -96,7 +107,7 @@ abstract class UserDatabase : RoomDatabase() {
                     UserDatabase::class.java,
                     "healthheat_user_database"
                 )
-                .addMigrations(MIGRATION_9_10, MIGRATION_10_11)
+                .addMigrations(MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
                 // Only pre-release development schemas may be wiped.
                 .fallbackToDestructiveMigrationFrom(true, 1, 2, 3, 4, 5, 6, 7, 8)
                 .build()

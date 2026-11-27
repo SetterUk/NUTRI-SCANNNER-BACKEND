@@ -4,7 +4,9 @@ from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
 from app.models.products import Product, UserAddedProduct, PersonalizedAnalysis
-from app.services.openfoodfacts import OFFUnavailable, get_product_from_api
+from app.services.openfoodfacts import (
+    MISSING_NUTRITION_MESSAGE, OFFUnavailable, get_product_from_api, has_real_nutrients,
+)
 from app.services.alternatives import ALTERNATIVES_VERSION, find_alternatives, filter_for_user
 from app.services.personal import personal_alerts, apply_personal_alerts
 from app.services.scoring import compute_health_score, extract_allergens
@@ -178,15 +180,26 @@ async def scan_product(
         session.add(product)
     else:
         product.scan_count += 1
-        # Rows analysed before v3 stored only the broadest category, which skewed their scores.
-        # Refresh them from OFF once; if OFF is down, carry on with what we have.
-        if product.source == "OFF" and (product.analysis_version or 0) < GENERIC_ANALYSIS_VERSION:
+        # Refresh OFF rows if stale (>30 days) or analysed before current version so OFF corrections arrive.
+        is_stale_off = (
+            product.updated_at is None
+            or datetime.utcnow() - product.updated_at > timedelta(days=30)
+        )
+        if product.source == "OFF" and ((product.analysis_version or 0) < GENERIC_ANALYSIS_VERSION or is_stale_off):
+            before = _label_fingerprint(product)
             try:
                 raw_data = await get_product_from_api(barcode, retries=0)
             except OFFUnavailable:
                 raw_data = None
             if raw_data:
                 _apply_off_data(product, raw_data)
+                # Re-analyse only when OFF actually changed the label data; otherwise the 30-day
+                # check would regenerate every product's prose with Groq once a month.
+                if is_stale_off and _label_fingerprint(product) != before:
+                    product.analysis_version = 0
+            elif is_stale_off:
+                # OFF down or product removed: try again in a day, not on every scan.
+                product.updated_at = datetime.utcnow() - timedelta(days=29)
         session.add(product)
 
     # 3. ANALYSIS: /api/scan/{barcode} serves the cached generic (profile-free) analysis so all
@@ -196,7 +209,13 @@ async def scan_product(
     profile_ctx = _profile_context(profile)
 
     agent_output = None
-    if product.health_score is not None and (product.analysis_version or 0) >= GENERIC_ANALYSIS_VERSION:
+    has_nutrients = has_real_nutrients(product.nutrients)
+    if not has_nutrients:
+        # No label facts: never score or call the LLM; ask for a back-label photo instead.
+        # (Running the analysis here used to write a guessed score back to the row.)
+        logger.info(f"No nutrition facts for barcode {barcode}; skipping analysis")
+        agent_output = _missing_nutrition_output(product)
+    elif product.health_score is not None and (product.analysis_version or 0) >= GENERIC_ANALYSIS_VERSION:
         logger.info(f"Serving cached generic analysis for barcode {barcode}")
         agent_output = {k: getattr(product, k) for k in ANALYSIS_FIELDS}
 
@@ -248,11 +267,41 @@ async def scan_product(
     response_data = product.model_dump()
     response_data.update(agent_output)
     response_data["alternatives"] = filter_for_user(product.alternatives, profile_ctx)
-    if agent_output.get("health_score") is not None:
+    # Allergy/diet checks read ingredients and allergen tags, not the score, so they run even
+    # when nutrition facts (and therefore the score) are missing.
+    # General review: the product's own verdict for everyone. This user's allergy/diet conflicts
+    # ride along as a warning banner; the personal verdict comes from /scan/{barcode}/personal.
+    if current_user:
         allergens = extract_allergens(product.ingredients_text or "", product.allergens)
         alerts = personal_alerts(allergens, product.diet_tags, product.ingredients_text, profile_ctx)
-        response_data = apply_personal_alerts(response_data, alerts)
+        response_data = apply_personal_alerts(response_data, alerts, override_verdict=False)
     return response_data
+
+
+@router.get("/products/search", response_model=List[ProductResponse])
+async def search_products_by_name(
+    q: str,
+    limit: int = 20,
+    session: AsyncSession = Depends(get_session),
+):
+    """Fast trigram-indexed product name & brand search across the local Indian food catalog."""
+    term = (q or "").strip()
+    if len(term) < 2:
+        return []
+    safe_limit = max(1, min(limit, 50))
+    stmt = (
+        select(Product)
+        .where((Product.name.ilike(f"%{term}%")) | (Product.brand.ilike(f"%{term}%")))
+        .order_by(Product.scan_count.desc(), Product.health_score.desc().nulls_last())
+        .limit(safe_limit)
+    )
+    products = (await session.execute(stmt)).scalars().all()
+    out = []
+    for p in products:
+        row = p.model_dump()
+        row["alternatives"] = []
+        out.append(row)
+    return out
 
 
 @router.post("/scan/{barcode}/personal", response_model=ProductResponse)
@@ -273,12 +322,18 @@ async def scan_product_personal(
     ).scalars().first()
     profile_ctx = _profile_context(profile)
 
-    if not any(v for v in profile_ctx.values()):
+    if not has_real_nutrients(product.nutrients):
+        # Without label facts the LLM could only guess; allergy/diet alerts still apply below.
+        agent_output = _missing_nutrition_output(product)
+    elif not any(v for v in profile_ctx.values()):
         # No profile set: return generic analysis + alerts without an extra LLM call.
         agent_output = {k: getattr(product, k) for k in ANALYSIS_FIELDS}
     else:
         profile_hash = hashlib.sha256(
-            json.dumps({"analysis_version": GENERIC_ANALYSIS_VERSION, **profile_ctx}, sort_keys=True, default=str).encode()
+            # The product's label data is part of the key: an edited label must not keep serving
+            # a personal verdict that was written for the old one.
+            json.dumps({"analysis_version": GENERIC_ANALYSIS_VERSION, "label": _label_fingerprint(product),
+                        **profile_ctx}, sort_keys=True, default=str).encode()
         ).hexdigest()
         cached_personal = (
             await session.execute(
@@ -315,11 +370,39 @@ async def scan_product_personal(
     response_data = product.model_dump()
     response_data.update(agent_output)
     response_data["alternatives"] = filter_for_user(product.alternatives, profile_ctx)
-    if agent_output.get("health_score") is not None:
-        allergens = extract_allergens(product.ingredients_text or "", product.allergens)
-        alerts = personal_alerts(allergens, product.diet_tags, product.ingredients_text, profile_ctx)
-        response_data = apply_personal_alerts(response_data, alerts)
+    # Allergy/diet checks read ingredients and allergen tags, not the score, so they run even
+    # when nutrition facts (and therefore the score) are missing.
+    allergens = extract_allergens(product.ingredients_text or "", product.allergens)
+    alerts = personal_alerts(allergens, product.diet_tags, product.ingredients_text, profile_ctx)
+    response_data = apply_personal_alerts(response_data, alerts)
     return response_data
+
+
+def _label_fingerprint(product: Product) -> tuple:
+    """The label data the score depends on: per-100 g values, ingredients and additives."""
+    values = {}
+    for k, v in (product.nutrients or {}).items():
+        if k.endswith("_100g"):
+            try:
+                values[k] = round(float(v), 2)
+            except (TypeError, ValueError):
+                continue
+    return (
+        tuple(sorted(values.items())),
+        (product.ingredients_text or "").strip().lower(),
+        tuple(sorted(product.additives_tags or [])),
+    )
+
+
+def _missing_nutrition_output(product: Product) -> dict:
+    """Analysis fields for a product with no label facts: no score, no verdict, ask for a photo."""
+    out = {k: getattr(product, k) for k in ANALYSIS_FIELDS}
+    out.update({
+        "health_score": None, "verdict": None, "is_good_for_health": None,
+        "health_scale": None, "safe_consumption_frequency": None,
+        "health_reason": MISSING_NUTRITION_MESSAGE, "summary": MISSING_NUTRITION_MESSAGE,
+    })
+    return out
 
 
 def _apply_off_data(product: Product, raw: dict) -> None:
@@ -503,10 +586,11 @@ async def contribute_to_product(
         )
         session.add(product)
     else:
-        # Update existing
+        # Update existing — mark as community-submitted so provenance is clear.
         product.name = data.name
         product.ingredients_text = ingredients_text
         product.ingredients = ingredients_list
+        product.source = "COMMUNITY_UNVERIFIED"
         
         # Invalidate AI Cache!
         product.health_score = None
@@ -715,6 +799,27 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage]
 
+async def _groq_chat_with_retry(messages: list, model: str = "openai/gpt-oss-120b", **kwargs):
+    """Calls Groq while rotating past 429 rate-limited and 401 invalid keys."""
+    from app.core.groq_manager import groq_manager
+    attempts = max(3, len(groq_manager.keys))
+    last_err = None
+    for _ in range(attempts):
+        client = groq_manager.get_best_client()
+        try:
+            return await client.chat.completions.create(model=model, messages=messages, **kwargs)
+        except Exception as e:
+            last_err = e
+            err = str(e).lower()
+            if "429" in err or "rate limit" in err:
+                groq_manager.mark_rate_limited(client, retry_after_seconds=60.0)
+            elif "401" in err or "invalid_api_key" in err or "invalid api key" in err:
+                groq_manager.mark_rate_limited(client, retry_after_seconds=86400.0)
+            else:
+                raise
+    raise last_err
+
+
 @router.post("/chat")
 @limiter.limit("20/minute")
 async def chat_with_nutritionist(
@@ -722,8 +827,6 @@ async def chat_with_nutritionist(
     data: ChatRequest,
     current_user: User = Depends(get_current_user)
 ):
-    from app.core.groq_manager import groq_manager
-    client = groq_manager.get_best_client()
     try:
         allowed_roles = {"system", "user", "assistant"}
         raw_messages = [
@@ -743,9 +846,9 @@ async def chat_with_nutritionist(
                 )
             })
 
-        response = await client.chat.completions.create(
-            model="openai/gpt-oss-120b",
+        response = await _groq_chat_with_retry(
             messages=raw_messages,
+            model="openai/gpt-oss-120b",
             # Chat answers are everyday food advice; the default (medium) reasoning made replies slow.
             reasoning_effort="low",
         )
@@ -754,6 +857,184 @@ async def chat_with_nutritionist(
     except Exception as e:
         logger.error(f"Chat error: {e}")
         raise HTTPException(status_code=500, detail="Error generating response")
+
+
+class MealParseRequest(BaseModel):
+    text: str
+
+
+@router.post("/meals/parse")
+@limiter.limit("30/minute")
+async def parse_meal_text(
+    request: Request,
+    data: MealParseRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """AI-powered Indian & global multi-item meal parser with realistic portion weights (IFCT/INDB calibrated)."""
+    text = (data.text or "").strip()[:500]
+    if not text:
+        raise HTTPException(status_code=400, detail="Meal text cannot be empty")
+
+    prompt = (
+        f"Parse this meal log into individual food items using realistic Indian/global household portion weights "
+        f"(IFCT 2017 / INDB standards: e.g. 1 roti=35g, 1 aloo paratha=110g, 1 katori dal=180g, 1 bowl poha=150g, "
+        f"1 plate biryani=320g, 1 dosa=100g, 1 idli=50g, 1 cup chai=150g, 1 scoop whey=30g).\n"
+        f"Meal text: \"{text}\"\n"
+        "Return ONLY valid JSON:\n"
+        '{"meal_slot": "breakfast"|"lunch"|"dinner"|"snack"|null, '
+        '"items": [{"name": "string", "grams": number, "calories": number, "protein": number, '
+        '"carbs": number, "fat": number, "fiber": number}]}'
+    )
+    try:
+        resp = await _groq_chat_with_retry(
+            messages=[
+                {"role": "system", "content": "You are an Indian nutrition calculator. Return valid JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            model="openai/gpt-oss-120b",
+            response_format={"type": "json_object"},
+            reasoning_effort="low",
+        )
+        parsed = json.loads(resp.choices[0].message.content or "{}")
+        items = []
+        for it in (parsed.get("items") or []):
+            if not isinstance(it, dict) or not it.get("name"):
+                continue
+            items.append({
+                "name": str(it["name"]).strip()[:80],
+                "grams": max(1.0, float(it.get("grams") or 100.0)),
+                "calories": max(0.0, float(it.get("calories") or 0.0)),
+                "protein": max(0.0, float(it.get("protein") or 0.0)),
+                "carbs": max(0.0, float(it.get("carbs") or 0.0)),
+                "fat": max(0.0, float(it.get("fat") or 0.0)),
+                "fiber": max(0.0, float(it.get("fiber") or 0.0)),
+            })
+        return {"meal_slot": parsed.get("meal_slot"), "items": items}
+    except Exception as e:
+        logger.error(f"Meal parse error: {e}")
+        raise HTTPException(status_code=503, detail="Meal parser unavailable")
+
+
+class OcrProductRequest(BaseModel):
+    image_base64: str
+    name: Optional[str] = None
+
+
+@router.post("/scan/{barcode}/ocr", response_model=ProductResponse)
+@limiter.limit("10/minute")
+async def ocr_product_label(
+    barcode: str,
+    request: Request,
+    data: OcrProductRequest,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Extracts nutrition facts & ingredients from a back-label photo via Vision LLM, scores it, and saves to DB."""
+    if not data.image_base64 or len(data.image_base64) > 7_000_000:
+        raise HTTPException(status_code=400, detail="Invalid or too large image (max ~5 MB).")
+
+    img_uri = data.image_base64 if data.image_base64.startswith("data:") else f"data:image/jpeg;base64,{data.image_base64}"
+    prompt = (
+        "Read the packaged food label in this image and extract nutrition values normalized PER 100g (or 100ml). "
+        "Return ONLY valid JSON:\n"
+        '{"name": "string or null", "brand": "string or null", "ingredients_text": "string or empty", '
+        '"serving_size": "string or null", "energy_kcal_100g": number|null, "sugars_100g": number|null, '
+        '"salt_100g": number|null, "saturated_fat_100g": number|null, "fat_100g": number|null, '
+        '"carbohydrates_100g": number|null, "proteins_100g": number|null, "fiber_100g": number|null}'
+    )
+    try:
+        resp = await _groq_chat_with_retry(
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                ],
+            }],
+            model="meta-llama/llama-4-scout-17b-16e-instruct",
+            response_format={"type": "json_object"},
+        )
+        extracted = json.loads(resp.choices[0].message.content or "{}")
+    except Exception as e:
+        logger.error(f"OCR Vision error for {barcode}: {e}")
+        raise HTTPException(status_code=503, detail="Could not read nutrition label from image.")
+
+    nutrients = {}
+    for src, dst in (
+        ("energy_kcal_100g", "energy-kcal_100g"),
+        ("sugars_100g", "sugars_100g"),
+        ("salt_100g", "salt_100g"),
+        ("saturated_fat_100g", "saturated-fat_100g"),
+        ("fat_100g", "fat_100g"),
+        ("carbohydrates_100g", "carbohydrates_100g"),
+        ("proteins_100g", "proteins_100g"),
+        ("fiber_100g", "fiber_100g"),
+    ):
+        val = extracted.get(src)
+        if val is not None:
+            try:
+                nutrients[dst] = float(val)
+            except (TypeError, ValueError):
+                pass
+
+    ing_text = (extracted.get("ingredients_text") or "").strip()
+    ing_list = [i.strip() for i in ing_text.split(",") if i.strip()] or ["Unknown Ingredients"]
+
+    product = (await session.execute(select(Product).where(Product.barcode == barcode))).scalars().first()
+    if not product:
+        product = Product(barcode=barcode, name=data.name or extracted.get("name") or "Scanned Product", source="OCR", ingredients=ing_list)
+    else:
+        if data.name or extracted.get("name"):
+            product.name = data.name or extracted.get("name")
+        product.source = "OCR"
+        product.ingredients = ing_list
+    if extracted.get("brand"):
+        product.brand = str(extracted["brand"])[:255]
+    if ing_text:
+        product.ingredients_text = ing_text[:4000]
+    if nutrients:
+        product.nutrients = nutrients
+    if extracted.get("serving_size"):
+        product.serving_size = str(extracted["serving_size"])[:100]
+
+    from app.agents.nutritionist import explain, breakdown
+    scoring = compute_health_score(
+        nutrients=product.nutrients or {},
+        nova_group=product.nova_group,
+        nutri_score=product.nutri_score,
+        additives_tags=product.additives_tags or [],
+        nutrient_levels=product.nutrient_levels or {},
+        ingredients=product.ingredients or [],
+        ingredients_text=product.ingredients_text or "",
+        categories=product.categories,
+        serving_size=product.serving_size,
+        product_name=product.name,
+        food_groups=product.food_groups or [],
+        off_allergens=product.allergens,
+    )
+    exp = explain(scoring, product.name, product.nutrients or {})
+    product.verdict = scoring.verdict
+    product.is_good_for_health = scoring.is_good_for_health
+    product.health_scale = scoring.health_scale
+    product.safe_consumption_frequency = scoring.safe_consumption_frequency
+    product.health_score = scoring.health_score
+    product.score_breakdown = breakdown(scoring)
+    product.health_reason = exp["health_reason"]
+    product.summary = exp["summary"]
+    product.nutrition_analysis = exp["nutrition_analysis"]
+    product.analysis_version = GENERIC_ANALYSIS_VERSION
+    product.updated_at = datetime.utcnow()
+    session.add(product)
+    await session.commit()
+    await session.refresh(product)
+
+    profile = (await session.execute(select(UserProfile).where(UserProfile.user_id == current_user.id))).scalars().first()
+    profile_ctx = _profile_context(profile)
+    response_data = product.model_dump()
+    response_data["alternatives"] = filter_for_user(product.alternatives, profile_ctx)
+    allergens = extract_allergens(product.ingredients_text or "", product.allergens)
+    alerts = personal_alerts(allergens, product.diet_tags, product.ingredients_text, profile_ctx)
+    return apply_personal_alerts(response_data, alerts, override_verdict=False)
 
 
 @router.delete("/account")

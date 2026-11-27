@@ -53,12 +53,15 @@ def personal_alerts(allergens: list, diet_tags: Optional[list], ingredients_text
     return alerts
 
 
-def apply_personal_alerts(analysis: dict, alerts: list) -> dict:
-    """Overrides the verdict when the product is unsafe or off-diet for this user. The score is kept:
+def apply_personal_alerts(analysis: dict, alerts: list, override_verdict: bool = True) -> dict:
+    """Attaches this user's allergy/diet conflicts. With override_verdict (the "Is this good for
+    me?" answer) the verdict becomes AVOID; without it (the general review from /scan) the
+    product's own verdict stays and the alerts are shown beside it. The score is always kept:
     it describes the product, and the alert says why this user should skip it anyway."""
     out = dict(analysis)
     out["personal_alerts"] = alerts
-    if alerts:
+    out["personal_checked"] = True
+    if alerts and override_verdict:
         out["verdict"] = "AVOID"
         out["is_good_for_health"] = False
         out["safe_consumption_frequency"] = "Not suitable for you"

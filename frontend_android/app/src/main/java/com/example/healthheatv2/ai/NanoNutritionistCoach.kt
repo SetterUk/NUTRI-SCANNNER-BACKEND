@@ -330,6 +330,22 @@ class NanoNutritionistCoach(
         userProfile: UserProfile,
         nutritionEngine: NutritionEngine
     ): String = withContext(Dispatchers.IO) {
+        val barcode = product.barcode
+        if (!useLocalModel.value && !barcode.isNullOrBlank() &&
+            com.example.healthheatv2.network.RetrofitClient.authToken != null
+        ) {
+            try {
+                val personal = com.example.healthheatv2.network.RetrofitClient.apiService.getPersonalProductAnalysis(barcode)
+                val parts = listOfNotNull(
+                    personal.personalAlerts?.takeIf { it.isNotEmpty() }?.joinToString(" • ") { "⚠️ $it" },
+                    personal.healthReason?.takeIf { it.isNotBlank() },
+                    personal.summary?.takeIf { it.isNotBlank() }
+                )
+                if (parts.isNotEmpty()) return@withContext parts.joinToString("\n\n")
+            } catch (_: Exception) {
+                // Fall back to local/chat cascade if offline or server busy.
+            }
+        }
         val live = fetchLiveContext(nutritionEngine, userProfile)
         val systemPrompt = promptBuilder.buildProductAnalysisPrompt(product, userProfile, live.intake, live.gaps, live.icmrRules)
         val productName = product.name ?: "this product"

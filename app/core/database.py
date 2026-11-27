@@ -75,6 +75,11 @@ async def init_db():
             await conn.execute(text("ALTER TABLE product ALTER COLUMN safe_consumption_frequency DROP NOT NULL;"))
             await conn.execute(text("ALTER TABLE product ALTER COLUMN health_score DROP NOT NULL;"))
             await conn.execute(text("ALTER TABLE product ALTER COLUMN summary DROP NOT NULL;"))
+
+            # 3. Fast trigram search indexes for product names & alternatives categories
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm;"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_product_name_trgm ON product USING GIN (name gin_trgm_ops);"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_product_categories_trgm ON product USING GIN (categories gin_trgm_ops);"))
             print("Successfully applied automated schema updates.")
         except Exception as e:
             print(f"Automated schema update notice (might already be applied): {e}")        

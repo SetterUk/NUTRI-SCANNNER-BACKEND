@@ -978,6 +978,10 @@ VERDICT_BANDS = [
 ]
 
 
+# Highest score (top of the OKAY band) for a product whose sugar or salt is not in its label data.
+PARTIAL_LABEL_CAP = 64.0
+
+
 def verdict_for(score: int) -> str:
     return next(v for floor, v, _ in VERDICT_BANDS if score >= floor)
 
@@ -1205,6 +1209,19 @@ def compute_health_score(
             "points": -10.0
         })
         raw = max(0.0, raw - 10.0)
+
+    # Missing sugar or salt is unknown, not zero: without this, an incomplete label (e.g. a very
+    # salty jerky whose data lacks salt) scored GREAT. Cap at the top of OKAY until it's known.
+    missing_key = [name for name, keys in (("Sugar", ("sugars_100g",)), ("Salt", ("salt_100g", "sodium_100g")))
+                   if all(nutrients.get(k) is None for k in keys)]
+    if missing_key and raw > PARTIAL_LABEL_CAP:
+        raw = PARTIAL_LABEL_CAP
+        listed = " and ".join(missing_key)
+        all_deductions.insert(0, {
+            "reason": f"{listed} not listed in the label data — score capped at {int(PARTIAL_LABEL_CAP)} until it is known",
+            "label": f"{listed} not listed — check the pack",
+            "points": "cap",
+        })
 
     health_score = int(max(0.0, min(100.0, raw)))
 

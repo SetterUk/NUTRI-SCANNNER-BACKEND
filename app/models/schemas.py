@@ -110,6 +110,10 @@ class ProductResponse(AIAnalysisResult):
 
     food_groups: Optional[List[str]] = Field(default_factory=list)
     diet_tags: Optional[List[str]] = Field(default_factory=list)
+    source: Optional[str] = "OFF"
+    # True when personal_alerts were computed for the signed-in user. False on history rows and
+    # anonymous scans: the app then must not read an empty alert list as "safe for you".
+    personal_checked: bool = False
 
     alternatives: List[AlternativeProduct] = []
     # Allergy/diet conflicts for the signed-in user; when present the verdict is AVOID.

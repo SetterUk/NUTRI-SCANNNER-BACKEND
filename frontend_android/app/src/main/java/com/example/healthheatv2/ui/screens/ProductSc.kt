@@ -142,8 +142,9 @@ fun ProductScreen(
     when (val state = apiState) {
         is ApiState.Success -> {
             val product = state.data
-            // One score and one verdict, both from the server. The verdict already includes this
-            // user's allergy/diet checks, so the app no longer adjusts the score on the phone.
+            // One score and one verdict, both from the server: the general review of the product,
+            // the same for everyone. This user's allergy/diet conflicts show as a banner above it,
+            // and the personal verdict comes from "Is this good for me?" (/scan/{barcode}/personal).
             val score = product.healthScore
             val tier = ScoreTier.of(product.verdict, score)
             val verdictColor = tier?.color() ?: colors.textSecondary
@@ -192,6 +193,17 @@ fun ProductScreen(
                     item {
                         Spacer(Modifier.height(20.dp))
                         PersonalAlertBanner(alerts = alerts, modifier = Modifier.padding(horizontal = 20.dp))
+                    }
+                } else if (product.personalChecked != true &&
+                    (userProfile.allergies.isNotEmpty() || userProfile.dietType != "omnivore")
+                ) {
+                    // No alerts only means "safe for you" when the server checked this profile.
+                    item {
+                        Spacer(Modifier.height(20.dp))
+                        UncheckedAllergyNotice(
+                            onRetry = { viewModel.lookupBarcode(viewModel.lastScannedBarcode) },
+                            modifier = Modifier.padding(horizontal = 20.dp)
+                        )
                     }
                 }
 
@@ -963,6 +975,32 @@ private fun PersonalAlertBanner(alerts: List<String>, modifier: Modifier = Modif
                 color = colors.textSecondary,
                 fontSize = 11.sp,
                 lineHeight = 15.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun UncheckedAllergyNotice(onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.accentAmber.copy(alpha = 0.10f))
+            .border(1.dp, colors.accentAmber.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+            .clickable { onRetry() }
+            .padding(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = colors.accentAmber, modifier = Modifier.size(22.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Not yet checked against your allergies", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "This is a saved result. Connect to the internet and tap here to check it against your profile, and read the pack label.",
+                color = colors.textSecondary,
+                fontSize = 13.sp,
+                lineHeight = 18.sp
             )
         }
     }

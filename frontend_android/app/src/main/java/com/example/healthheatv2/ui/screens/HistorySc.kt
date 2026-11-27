@@ -28,8 +28,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import coil.request.ImageRequest
+
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import com.example.healthheatv2.R
@@ -60,6 +61,10 @@ fun HistoryScreen(
     val colors = LocalAppColors.current
     val history by viewModel.searchHistory
     val isDark by themeViewModel.isDark
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshHistory()
+    }
 
     var searchQuery by remember { mutableStateOf("") }
     var activeFilter by remember { mutableStateOf("All") }
@@ -356,7 +361,13 @@ private fun HistoryItemCard(
                 .background(verdictColor.copy(alpha = 0.12f)),
             contentAlignment = Alignment.Center
         ) {
-            SubcomposeAsyncImage(
+            Text(
+                text = product.name?.take(1)?.uppercase() ?: "?",
+                color = verdictColor,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
                     .data(if (product.imageUrl?.startsWith("/") == true) {
                         com.example.healthheatv2.network.RetrofitClient.BASE_URL.dropLast(1) + product.imageUrl
@@ -364,22 +375,15 @@ private fun HistoryItemCard(
                         product.imageUrl
                     })
                     .crossfade(true)
+                    .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
+                    .diskCachePolicy(coil.request.CachePolicy.ENABLED)
                     .build(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-                error = {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                        Text(
-                            text = product.name?.take(1)?.uppercase() ?: "?",
-                            color = verdictColor,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
+                modifier = Modifier.fillMaxSize()
             )
         }
+
 
         // Main info
         Column(modifier = Modifier.weight(1f)) {

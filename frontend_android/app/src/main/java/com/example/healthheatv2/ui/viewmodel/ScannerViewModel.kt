@@ -33,11 +33,18 @@ class ScannerViewModel(private val repository: ProductRepository) : ViewModel() 
     private var lookupJob: Job? = null
     private var historyJob: Job? = null
 
-    /** History for whoever is signed in: their account's scans, or this phone's when offline. App.kt calls this on sign-in. */
+    /** History for whoever is signed in: shows local cache immediately, then syncs cloud scans. */
     fun refreshHistory() {
         historyJob?.cancel()
         historyJob = viewModelScope.launch {
-            _searchHistory.value = repository.getSearchHistory()
+            if (_searchHistory.value.isEmpty()) {
+                val local = repository.getLocalHistory()
+                if (local.isNotEmpty()) _searchHistory.value = local
+            }
+            val synced = repository.getSearchHistory()
+            if (synced.isNotEmpty() || _searchHistory.value.isEmpty()) {
+                _searchHistory.value = synced
+            }
         }
     }
 

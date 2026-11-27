@@ -54,6 +54,26 @@ data class AuthResponse(
     @SerializedName("token_type") val tokenType: String,
     @SerializedName("user") val user: AuthUser? = null
 )
+data class MealParseRequest(
+    @SerializedName("text") val text: String
+)
+data class ParsedMealItemDto(
+    @SerializedName("name") val name: String,
+    @SerializedName("grams") val grams: Float,
+    @SerializedName("calories") val calories: Float,
+    @SerializedName("protein") val protein: Float,
+    @SerializedName("carbs") val carbs: Float,
+    @SerializedName("fat") val fat: Float,
+    @SerializedName("fiber") val fiber: Float
+)
+data class MealParseResponse(
+    @SerializedName("meal_slot") val mealSlot: String? = null,
+    @SerializedName("items") val items: List<ParsedMealItemDto> = emptyList()
+)
+data class OcrProductRequest(
+    @SerializedName("image_base64") val imageBase64: String,
+    @SerializedName("name") val name: String? = null
+)
 data class AuthUser(
     @SerializedName("id") val id: Long?,
     @SerializedName("email") val email: String?
@@ -115,10 +135,17 @@ data class FoodResponse(
     @SerializedName("alternatives") val alternatives: List<AlternativeProduct>?,
     @SerializedName("verdict_color") val verdictColor: String?,
     @SerializedName("score_breakdown") val scoreBreakdown: ScoreBreakdown? = null,
-    /** Allergy/diet conflicts for the signed-in user; when non-empty the verdict is AVOID. */
+    /**
+     * Allergy/diet conflicts for the signed-in user. On /scan they sit beside the product's own
+     * (general) verdict; on /scan/{barcode}/personal ("Is this good for me?") they make it AVOID.
+     */
     @SerializedName("personal_alerts") val personalAlerts: List<String>? = null,
+    /** True when personalAlerts were checked against this user's profile; an empty list means safe only then. */
+    @SerializedName("personal_checked") val personalChecked: Boolean? = null,
     /** Only set on /scan/history rows: when this user last scanned the product (UTC, ISO-8601). */
-    @SerializedName("scanned_at") val scannedAt: String? = null
+    @SerializedName("scanned_at") val scannedAt: String? = null,
+    /** Provenance: OFF, OCR, COMMUNITY_UNVERIFIED, or MANUAL. */
+    @SerializedName("source") val source: String? = null
 )
 
 // ── Meal/weight sync (/api/tracking/sync); times are epoch milliseconds ──
@@ -185,6 +212,21 @@ interface ApiService {
         @Path("barcode") barcode: String,
         @Query("user_profile") userProfile: String = "General Health" // Optional, matches your default
     ): FoodResponse
+
+    /** On-demand personalized LLM insight ("Ask AI — Is This Good For Me?"). */
+    @POST("/api/scan/{barcode}/personal")
+    suspend fun getPersonalProductAnalysis(@Path("barcode") barcode: String): FoodResponse
+
+    /** Vision OCR label extraction for missing or incomplete packaged products. */
+    @POST("/api/scan/{barcode}/ocr")
+    suspend fun ocrProduct(
+        @Path("barcode") barcode: String,
+        @Body request: OcrProductRequest
+    ): FoodResponse
+
+    /** AI-powered Indian & global multi-item meal parser with realistic portion weights. */
+    @POST("/api/meals/parse")
+    suspend fun parseMeal(@Body request: MealParseRequest): MealParseResponse
 
     @GET("/api/scan/history")
     suspend fun getHistory(): List<FoodResponse>

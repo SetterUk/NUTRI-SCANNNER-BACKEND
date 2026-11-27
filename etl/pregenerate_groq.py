@@ -23,8 +23,8 @@ from sqlmodel import select
 
 from app.agents.nutritionist import breakdown, explain
 from app.core.database import async_session_factory
-from app.core.groq_manager import groq_manager
 from app.models.products import Product
+from app.services.openfoodfacts import MISSING_NUTRITION_MESSAGE, has_real_nutrients
 from app.services.scoring import (
     _RED_ADDITIVES,
     _ORANGE_ADDITIVES,
@@ -89,57 +89,130 @@ def _deterministic_ingredients_analysis(product: Product) -> List[Dict[str, str]
     return out
 
 
-async def fill_deterministic(batch_size: int = 250):
+_SWAP_TIPS = {
+    "beverages": "Swap sugary or artificially sweetened drinks for unsweetened nimbu pani, fresh coconut water, or plain chaas.",
+    "confectionery": "Keep portions small and pair with unsweetened nuts, or swap for dates, dark chocolate (70%+), or roasted makhana.",
+    "snacks": "Pair a small portion with roasted chana or sprouts, or swap fried/refined snacks for roasted makhana or unsalted almonds.",
+    "grains_bakery": "Choose 100% whole-grain/millet options without palm oil or added sugar, and pair with protein like dahi or paneer.",
+    "dairy": "Prefer plain unsweetened curd, paneer, or milk over flavored/sweetened dairy.",
+    "condiments": "Use sparingly as a flavouring rather than a main component; homemade chutneys cut hidden salt and sugar.",
+    "oils": "Use measured teaspoons (1–2 tsp per meal) and rotate cold-pressed mustard, groundnut, or olive oil.",
+    "protein_foods": "Great protein base—pair with high-fiber vegetables or whole grains for sustained energy.",
+    "whole_foods": "Minimally processed whole food—great as an everyday staple in balanced portions.",
+}
+
+
+def _rich_summary(scoring, product: Product, fallback_exp: dict) -> str:
+    """Builds a natural, category- and nutrient-specific summary with Indian swap advice."""
+    cat = scoring.category_group or "packaged_foods"
+    concerns = [c.lower() for c in (scoring.concerns or [])]
+    positives = [p.lower() for p in (scoring.positives or [])]
+
+    highlights = []
+    if positives:
+        highlights.append(f"stands out for {', '.join(positives[:2])}")
+    if concerns:
+        highlights.append(f"is held back by {', '.join(concerns[:2])}")
+
+    if highlights:
+        first_sent = f"{product.name} {' and '.join(highlights)}."
+    else:
+        first_sent = fallback_exp["summary"]
+
+    tip = _SWAP_TIPS.get(cat, f"Keep portions aligned with the suggested frequency ({scoring.safe_consumption_frequency}).")
+    if scoring.health_score >= 70:
+        second_sent = f"Fits well into a balanced Indian diet ({scoring.safe_consumption_frequency})."
+    else:
+        second_sent = f"Suggested frequency: {scoring.safe_consumption_frequency}. {tip}"
+    return f"{first_sent} {second_sent}"
+
+
+def apply_deterministic_analysis(p: Product) -> bool:
+    """Scores and explains a product in code ($0). Returns False when it has no nutrition
+    facts: then score and verdict are cleared rather than guessed."""
+    p.analysis_version = GENERIC_ANALYSIS_VERSION
+    p.updated_at = datetime.utcnow()
+    if not has_real_nutrients(p.nutrients):
+        p.verdict = None
+        p.is_good_for_health = None
+        p.health_scale = None
+        p.safe_consumption_frequency = None
+        p.health_score = None
+        p.health_reason = MISSING_NUTRITION_MESSAGE
+        p.summary = MISSING_NUTRITION_MESSAGE
+        p.nutrition_analysis = None
+        p.ingredients_analysis = _deterministic_ingredients_analysis(p)
+        return False
+    scoring = compute_health_score(
+        nutrients=p.nutrients or {},
+        nova_group=p.nova_group,
+        nutri_score=p.nutri_score,
+        additives_tags=p.additives_tags or [],
+        nutrient_levels=p.nutrient_levels or {},
+        ingredients=p.ingredients or [],
+        ingredients_text=p.ingredients_text or "",
+        categories=p.categories,
+        serving_size=p.serving_size,
+        product_name=p.name,
+        food_groups=p.food_groups or [],
+        off_allergens=p.allergens,
+    )
+    exp = explain(scoring, p.name, p.nutrients or {})
+    p.verdict = scoring.verdict
+    p.is_good_for_health = scoring.is_good_for_health
+    p.health_scale = scoring.health_scale
+    p.safe_consumption_frequency = scoring.safe_consumption_frequency
+    p.health_score = scoring.health_score
+    p.score_breakdown = breakdown(scoring)
+    p.health_reason = exp["health_reason"]
+    p.summary = _rich_summary(scoring, p, exp)
+    p.nutrition_analysis = exp["nutrition_analysis"]
+    p.ingredients_analysis = _deterministic_ingredients_analysis(p)
+    return True
+
+
+async def fill_deterministic(batch_size: int = 250, refresh_templates: bool = False):
     updated_total = 0
+    last_barcode = ""
     async with async_session_factory() as session:
         while True:
-            stmt = (
-                select(Product)
-                .where((Product.analysis_version < GENERIC_ANALYSIS_VERSION) | (Product.summary.is_(None)))
-                .limit(batch_size)
-            )
+            if refresh_templates:
+                # Only update rows that still have the old short template (never overwrite Groq-upgraded prose)
+                stmt = (
+                    select(Product)
+                    .where(
+                        Product.barcode > last_barcode,
+                        (Product.summary.ilike("%was compared with other%")) | (Product.summary.is_(None)),
+                    )
+                    .order_by(Product.barcode.asc())
+                    .limit(batch_size)
+                )
+            else:
+                stmt = (
+                    select(Product)
+                    .where((Product.analysis_version < GENERIC_ANALYSIS_VERSION) | (Product.summary.is_(None)))
+                    .limit(batch_size)
+                )
             rows = (await session.execute(stmt)).scalars().all()
             if not rows:
                 break
+            last_barcode = rows[-1].barcode
 
             for p in rows:
-                scoring = compute_health_score(
-                    nutrients=p.nutrients or {},
-                    nova_group=p.nova_group,
-                    nutri_score=p.nutri_score,
-                    additives_tags=p.additives_tags or [],
-                    nutrient_levels=p.nutrient_levels or {},
-                    ingredients=p.ingredients or [],
-                    ingredients_text=p.ingredients_text or "",
-                    categories=p.categories,
-                    serving_size=p.serving_size,
-                    product_name=p.name,
-                    food_groups=p.food_groups or [],
-                    off_allergens=p.allergens,
-                )
-                exp = explain(scoring, p.name, p.nutrients or {})
-                p.verdict = scoring.verdict
-                p.is_good_for_health = scoring.is_good_for_health
-                p.health_scale = scoring.health_scale
-                p.safe_consumption_frequency = scoring.safe_consumption_frequency
-                p.health_score = scoring.health_score
-                p.score_breakdown = breakdown(scoring)
-                p.health_reason = exp["health_reason"]
-                p.summary = exp["summary"]
-                p.nutrition_analysis = exp["nutrition_analysis"]
-                p.ingredients_analysis = _deterministic_ingredients_analysis(p)
-                p.analysis_version = GENERIC_ANALYSIS_VERSION
-                p.updated_at = datetime.utcnow()
+                apply_deterministic_analysis(p)
                 session.add(p)
 
             await session.commit()
             updated_total += len(rows)
-            logger.info(f"Filled deterministic explanations for {updated_total:,} products...")
+            logger.info(f"Filled rich explanations for {updated_total:,} products...")
 
-    logger.info(f"Done! {updated_total:,} products now have complete instant responses.")
+    logger.info(f"Done! {updated_total:,} products now have rich instant responses.")
 
 
 async def upgrade_with_groq(limit: int = 500, offset: int = 0):
+    # Imported here: GroqKeyManager raises at import when no keys are set, and the
+    # deterministic modes (and etl.refill_nutrients) must run without Groq.
+    from app.core.groq_manager import groq_manager
     upgraded = 0
     async with async_session_factory() as session:
         stmt = (
@@ -207,7 +280,8 @@ async def upgrade_with_groq(limit: int = 500, offset: int = 0):
 def main():
     parser = argparse.ArgumentParser(description="Pre-generate product explanations in Neon.")
     parser.add_argument("--fill-deterministic", action="store_true", help="Fill all NULL products instantly ($0)")
-    parser.add_argument("--groq", action="store_true", help="Upgrade top products with Groq llama-3.3-70b-versatile")
+    parser.add_argument("--refresh-templates", action="store_true", help="Upgrade short template summaries with rich Indian swap prose (preserves Groq rows)")
+    parser.add_argument("--groq", action="store_true", help="Upgrade top products with Groq")
     parser.add_argument("--limit", type=int, default=500, help="Max products for Groq upgrade")
     parser.add_argument("--offset", type=int, default=0, help="Offset to skip already upgraded products")
     args = parser.parse_args()
@@ -217,6 +291,8 @@ def main():
 
     if args.fill_deterministic:
         asyncio.run(fill_deterministic())
+    elif args.refresh_templates:
+        asyncio.run(fill_deterministic(refresh_templates=True))
     elif args.groq:
         asyncio.run(upgrade_with_groq(limit=args.limit, offset=args.offset))
     else:

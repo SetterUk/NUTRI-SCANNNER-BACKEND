@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory, init_db
 from app.models.products import Product
+from app.services.openfoodfacts import extract_nutrients, has_real_nutrients, sanitize_nutrients
 from app.services.scoring import compute_health_score
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -87,11 +88,22 @@ def _build_image_url(code: str, raw: Dict[str, Any]) -> Optional[str]:
 
 def _to_product_row(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     code = str(raw.get("code") or "").strip()
-    name = (raw.get("product_name") or raw.get("product_name_en") or "").strip()
-    if not code or not name:
+    digits = re.sub(r"\D", "", code)
+    # Valid retail barcodes (EAN-8, UPC-A, EAN-13, ITF-14) are 8-14 digits; reject junk 15-26 digit codes.
+    if not code or len(digits) < 8 or len(digits) > 14:
+        return None
+    name = (
+        raw.get("product_name")
+        or raw.get("product_name_en")
+        or raw.get("product_name_hi")
+        or raw.get("generic_name")
+        or ""
+    ).strip()
+    if not name:
         return None
 
-    nutrients = raw.get("nutriments") or {}
+    # Reads both the classic `nutriments` dict and the 2026 `nutrition.aggregated_set` layout.
+    nutrients = sanitize_nutrients(extract_nutrients(raw))
     ingredients_text = (raw.get("ingredients_text") or raw.get("ingredients_text_en") or "").strip()
     if not nutrients and not ingredients_text:
         return None
@@ -124,7 +136,8 @@ def _to_product_row(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     allergens = raw.get("allergens") or ",".join(raw.get("allergens_tags") or [])
     serving_size = raw.get("serving_size")
 
-    # Compute deterministic 0-100 score offline ($0 LLM cost) so alternatives & search work instantly.
+    # Never assign a health_score or verdict when nutrition facts are completely empty.
+    has_nutrients = has_real_nutrients(nutrients)
     score_res = compute_health_score(
         nutrients=nutrients,
         nova_group=nova_group,
@@ -156,11 +169,11 @@ def _to_product_row(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "categories": categories_str[:2000] or None,
         "food_groups": food_groups,
         "diet_tags": diet_tags,
-        "verdict": score_res.verdict,
-        "is_good_for_health": score_res.is_good_for_health,
-        "health_scale": score_res.health_scale,
-        "safe_consumption_frequency": score_res.safe_consumption_frequency,
-        "health_score": score_res.health_score,
+        "verdict": score_res.verdict if has_nutrients else None,
+        "is_good_for_health": score_res.is_good_for_health if has_nutrients else None,
+        "health_scale": score_res.health_scale if has_nutrients else None,
+        "safe_consumption_frequency": score_res.safe_consumption_frequency if has_nutrients else None,
+        "health_score": score_res.health_score if has_nutrients else None,
         "score_breakdown": {
             "concerns": score_res.concerns,
             "positives": score_res.positives,

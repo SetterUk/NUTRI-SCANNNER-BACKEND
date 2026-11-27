@@ -211,12 +211,15 @@ fun App(modifier: Modifier = Modifier) {
                 }
         }
 
-        // History belongs to the signed-in account: load it on sign-in, drop it on sign-out so the next
-        // person on this phone doesn't see it. (A non-Success state with a token is just a reset, not a sign-out.)
+        // History belongs to the signed-in account: load it on sign-in, drop it ONLY when signed out
+        // (never clear during AuthState.Loading startup transitions, which caused history to flicker).
         LaunchedEffect(authState) {
             when {
                 authState is com.example.healthheatv2.ui.viewmodel.AuthState.Success -> scannerViewModel.refreshHistory()
-                RetrofitClient.authToken == null -> scannerViewModel.clearForSignOut()
+                authState is com.example.healthheatv2.ui.viewmodel.AuthState.Idle &&
+                    RetrofitClient.authToken == null &&
+                    authViewModel.getCurrentUser() == null -> scannerViewModel.clearForSignOut()
+                RetrofitClient.authToken != null -> scannerViewModel.refreshHistory()
             }
         }
 

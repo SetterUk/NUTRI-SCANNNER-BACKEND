@@ -88,3 +88,10 @@ def test_alternative_search_tags_skip_broad_ones():
                                 "en:salty-snacks,en:namkeen")
     assert tags == ["en:namkeen", "en:salty-snacks"]
     assert alt_mod._search_tags(None) == []
+
+
+def test_general_review_keeps_product_verdict_and_shows_alerts():
+    alerts = ["Contains peanuts (you listed a peanut allergy)"]
+    out = apply_personal_alerts({"verdict": "GREAT", "health_score": 90}, alerts, override_verdict=False)
+    assert out["verdict"] == "GREAT" and out["health_score"] == 90
+    assert out["personal_alerts"] == alerts and out["personal_checked"] is True

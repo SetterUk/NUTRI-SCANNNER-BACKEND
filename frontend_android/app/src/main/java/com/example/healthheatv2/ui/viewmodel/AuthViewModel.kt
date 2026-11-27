@@ -152,9 +152,10 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                 val profile = RetrofitClient.apiService.getProfile()
                 val previous = _userProfile.value
                 if (previous != null && previous != profile) {
-                    // Saved scan results include allergy checks for the old profile.
+                    // Saved scan results include allergy checks for the old profile: keep them in
+                    // History, but re-check each one when it is opened (deleting them emptied History).
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        com.example.healthheatv2.data.UserDatabase.getDatabase(getApplication()).productDao().deleteAll()
+                        com.example.healthheatv2.data.UserDatabase.getDatabase(getApplication()).productDao().markAllStale()
                     }
                 }
                 _userProfile.value = profile
