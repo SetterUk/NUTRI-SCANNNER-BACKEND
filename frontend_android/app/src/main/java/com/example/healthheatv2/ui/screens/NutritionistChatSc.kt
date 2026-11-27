@@ -68,21 +68,6 @@ fun NutritionistChatScreen(
     var showClearDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    // ── Local Model Detection on Tab Open ──────────────────────────────────────
-    val modelManager = remember { com.example.healthheatv2.ai.LLMModelManager(context) }
-    var detectedModelInfo by remember { mutableStateOf<com.example.healthheatv2.ai.LLMModelManager.ModelInfo?>(null) }
-    var showModelDetectedDialog by remember { mutableStateOf(false) }
-    val useLocalModel by nanoCoach.useLocalModel.collectAsState()
-
-    LaunchedEffect(Unit) {
-        val detected = modelManager.findSideloadedModel()
-        detectedModelInfo = detected
-        // If a local model is detected on disk, local mode is off, and user hasn't made a choice yet:
-        if (detected != null && !nanoCoach.useLocalModel.value && !nanoCoach.hasPromptedLocalModel()) {
-            showModelDetectedDialog = true
-        }
-    }
-
     Scaffold(
         containerColor = colors.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -98,48 +83,22 @@ fun NutritionistChatScreen(
                     IconButton(onClick = onBackClick) {
                         Icon(Icons.Filled.ArrowBack, contentDescription = "Back", tint = colors.textPrimary)
                     }
-                    val statusLabel by nanoCoach.modelState.collectAsState()
-                    val statusText = nanoCoach.getStatusLabel()
-                    var showDiagnosticsDialog by remember { mutableStateOf(false) }
-
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .padding(start = 8.dp)
-                            .clickable { showDiagnosticsDialog = true }
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Nutribot",
-                                color = colors.textPrimary,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                imageVector = Icons.Filled.Info,
-                                contentDescription = "AI Diagnostics",
-                                tint = colors.textHint,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        AnimatedVisibility(visible = statusText.isNotBlank()) {
-                            Text(
-                                text = "$statusText  ›",
-                                color = if (statusText.contains("Gemma") || statusText.contains("Ready"))
-                                    colors.accentGreen else colors.textHint,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
-                    if (showDiagnosticsDialog) {
-                        GemmaDiagnosticsDialog(
-                            nanoCoach = nanoCoach,
-                            userProfile = userProfile,
-                            nutritionEngine = nutritionEngine,
-                            onDismiss = { showDiagnosticsDialog = false }
+                        Text(
+                            text = "Nutribot",
+                            color = colors.textPrimary,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Personal Nutrition Coach",
+                            color = colors.textHint,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
                         )
                     }
 
@@ -183,72 +142,6 @@ fun NutritionistChatScreen(
                         },
                         containerColor = colors.card,
                         shape = RoundedCornerShape(16.dp)
-                    )
-                }
-
-                // Dialog prompting user if a local Gemma model file is detected on disk
-                if (showModelDetectedDialog && detectedModelInfo != null) {
-                    AlertDialog(
-                        onDismissRequest = {
-                            showModelDetectedDialog = false
-                            nanoCoach.setHasPromptedLocalModel(true)
-                        },
-                        title = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "⚡ Local Gemma Model Detected",
-                                    color = colors.textPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 18.sp
-                                )
-                            }
-                        },
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Found on-device model on disk:\n• ${detectedModelInfo?.name} (${detectedModelInfo?.sizeMb?.toInt()} MB)",
-                                    color = colors.accentGreen,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = "By default, Nutribot uses fast Cloud AI (0 MB RAM). Would you like to load Gemma into GPU/RAM memory for on-device inference, or keep using Cloud AI?",
-                                    color = colors.textSecondary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp
-                                )
-                            }
-                        },
-                        confirmButton = {
-                            Button(
-                                onClick = {
-                                    showModelDetectedDialog = false
-                                    nanoCoach.setHasPromptedLocalModel(true)
-                                    scope.launch {
-                                        nanoCoach.loadLocalModel()
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.accentGreen),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("⚡ Load Model", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            }
-                        },
-                        dismissButton = {
-                            OutlinedButton(
-                                onClick = {
-                                    showModelDetectedDialog = false
-                                    nanoCoach.setHasPromptedLocalModel(true)
-                                    nanoCoach.unloadLocalModel()
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("☁️ Keep Cloud (Default)", color = colors.textSecondary, fontSize = 13.sp)
-                            }
-                        },
-                        containerColor = colors.card,
-                        shape = RoundedCornerShape(20.dp)
                     )
                 }
 
